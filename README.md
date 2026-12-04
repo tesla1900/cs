@@ -4,15 +4,25 @@
 **Claude Code** on the right. It adds themes, a cheat sheet, attention highlights when Claude waits on
 you, and buttons in the top bar.
 
-```
-▐ claude-you ▌  1 api  ▐2 web ✕▌  +                       ~/code/web  ▃▅▂▆ 14:07  + claude  ✕ claude
-  WEB                 ┃ ╭─────────────────────────────────────────────╮
- ▾  src               ┃ │ ✻ Welcome to Claude Code                    │
-    ●  app.ts       M ┃ ╰─────────────────────────────────────────────╯
-    README.md         ┃ >
-```
+![cs: file tree on the left, Claude Code on the right, tabs on top](docs/screenshots/workspace.png)
 
-It runs in two modes:
+The top bar shows your tabs. ◆ means Claude in that tab is waiting for you, ● means it finished. ftree
+colours files by git status (**M** modified, **U** new) and marks folders with a dot when something inside changed.
+
+### Previews and extras
+
+| | |
+|---|---|
+| ![Markdown preview](docs/screenshots/markdown.png) **Enter on Markdown / HTML**: rendered preview (`e` = source in vim) | ![Picture preview](docs/screenshots/image.png) **Enter on a picture**: shown in the terminal, sharp in kitty / ghostty |
+| ![Live log viewer](docs/screenshots/logs.png) **Enter on a log**: live viewer that follows new lines, search, wrap | ![Cheat sheet](docs/screenshots/cheatsheet.png) **Alt+/**: every key on one sheet |
+| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: two themes, animations, idle scene, noob / pro buttons | ![Lofi idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel lofi scene (the cat walks) |
+| ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme | Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. |
+
+<sub>The screenshots use a made-up demo project; the Claude pane is shown empty.</sub>
+
+## Local vs server
+
+cs runs in two modes:
 
 | | `--local` (your laptop) | `--server` (shared box people ssh into) |
 |---|---|---|
@@ -88,3 +98,6 @@ claude/         settings template, status line, mods/usage-dock (local plugin ma
 ```
 
 When you add or change a key, add it to `config/cs/keys.txt` in the same change.
+
+Screenshots: `tools/ansi2html.py` turns `tmux capture-pane -e -p` output into a framed HTML terminal (Nerd Font,
+gap-free block characters). A headless Chromium screenshot of that page gives the PNG.
