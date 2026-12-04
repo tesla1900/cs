@@ -1,0 +1,619 @@
+#!/usr/bin/python3
+"""ftree-log — live log viewer in ftree's popup (like tail -f, but you can scroll back).
+
+  ftree-log FILE
+
+Opens at the bottom and FOLLOWS: new lines show up as they are written (checked 4x a second).
+Scroll up (wheel, k / ↑, PgUp) = paused: the view stays put and the footer counts the new lines.
+Scroll back down to the end, or press G / End / F, = following again.
+Big files open instantly: only the last 2 MB is read; older parts load as you scroll up.
+A file that gets truncated or rotated (logrotate, > file) is reloaded.
+ERROR / WARNING / INFO / DEBUG are coloured (unless the log has its own colours, which are kept).
+
+Keys: j k ↑ ↓ line · Space / PgDn, b / PgUp page · Ctrl+D / Ctrl+U half page · g / Home top · G / End / F follow
+      / search down · ? search up · n / N next / previous match · w wrap on / off (←/→ scroll when off)
+      e open in vim · D download · Ctrl+L redraw · q / Esc close
+"""
+import os, re, select, signal, shutil, subprocess, sys, termios, time, tty, unicodedata
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
+try:
+    import vibe
+    TH = vibe.my_theme()
+    FG = lambda k: vibe.fgc(TH[k])
+except Exception:
+    vibe, TH = None, None
+    _ANSI = {"red": 31, "amber": 33, "mint": 32, "blue": 34, "cyan": 36, "pink": 35, "violet": 35, "dim": 90,
+             "fg": 39, "orange": 33}
+    FG = lambda k: f"\033[{_ANSI.get(k, 39)}m"
+
+TAIL = 2 << 20             # bytes read when opening, and per "load older" step
+MAX_LOADED = 256 << 20     # stop loading older parts beyond this (memory)
+SEARCH_LOAD = 64 << 20     # a search upward loads at most this much older text by itself
+MAX_LINE = 20000           # longer lines are cut (a 1 MB JSON line would be pages of wrapped text)
+POLL = 0.25
+PREVIEW_VIM = os.path.expanduser("~/.config/ftree/preview.vim")
+OFF, REV, NOREV, BOLD = "\033[0m", "\033[7m", "\033[27m", "\033[1m"
+
+ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+TS_RE = re.compile(r"^\s*\[?(?:\d{4}-\d\d-\d\d[ T])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\]?")
+LEVEL_RE = re.compile(r"\b(CRITICAL|FATAL|ERROR|ERR|EXCEPTION|WARNING|WARN|SUCCESS|INFO|DEBUG|TRACE)\b")
+LEVEL_COL = {"CRITICAL": "red", "FATAL": "red", "ERROR": "red", "ERR": "red", "EXCEPTION": "red",
+             "WARNING": "amber", "WARN": "amber", "SUCCESS": "mint", "INFO": "blue", "DEBUG": "dim", "TRACE": "dim"}
+
+
+def cw(c):
+    o = ord(c)
+    if 0x20 <= o < 0x300:
+        return 1
+    if unicodedata.combining(c) or unicodedata.category(c) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def decorate(line):
+    """Colour a plain log line: timestamp dim, level word coloured, error / warning text tinted."""
+    if "\x1b" in line:
+        return line  # the log has its own colours
+    out, rest = "", line
+    m = TS_RE.match(rest)
+    if m and m.end():
+        out, rest = FG("dim") + m.group(0) + OFF, rest[m.end():]
+    m = LEVEL_RE.search(rest, 0, 80)
+    if m:
+        col = LEVEL_COL[m.group(1)]
+        tint = FG(col) if col in ("red", "amber") else ""
+        return out + rest[:m.start()] + FG(col) + BOLD + m.group(1) + OFF + tint + rest[m.end():] + (OFF if tint else "")
+    if "Traceback (most recent call last)" in rest or rest.startswith(("Traceback", "Exception", "Error:")):
+        return out + FG("red") + rest + OFF
+    return out + rest
+
+
+class Log:
+    """The file's text: lines[] holds what's loaded (from byte start_off on), partial = unfinished last line."""
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+        self.gone = False
+        self.note = ""
+        self.reload()
+
+    def reload(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.fd = os.open(self.path, os.O_RDONLY)
+        st = os.fstat(self.fd)
+        self.ino, size = (st.st_dev, st.st_ino), st.st_size
+        start = max(0, size - TAIL)
+        data = os.pread(self.fd, size - start, start)
+        if start:
+            cut = data.find(b"\n") + 1
+            if cut <= 0:  # one huge line: show its end
+                cut = 0
+            start += cut; data = data[cut:]
+        self.start_off, self.pos = start, start + len(data)
+        *full, self.partial = data.split(b"\n")
+        self.lines = [self.dec(b) for b in full]
+
+    @staticmethod
+    def dec(b):
+        s = b.decode("utf-8", "replace")
+        if "\r" in s:  # progress bars: keep what the terminal would have shown last
+            s = next((p for p in reversed(s.split("\r")) if p.strip()), "")
+        if len(s) > MAX_LINE:
+            s = s[:MAX_LINE] + f"  … (+{len(s) - MAX_LINE} chars)"
+        return s
+
+    @property
+    def size(self):
+        return self.pos
+
+    def items(self):
+        return len(self.lines) + (1 if self.partial else 0)
+
+    def item(self, i):
+        return self.lines[i] if i < len(self.lines) else self.dec(self.partial)
+
+    def poll(self):
+        """→ (n new complete lines, reloaded?)"""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            if not self.gone:
+                self.gone, self.note = True, "file deleted"
+                return 0, True
+            return 0, False
+        if self.gone or (st.st_dev, st.st_ino) != self.ino:  # rotated / recreated
+            self.gone = False
+            self.reload(); self.note = "file was replaced (rotated): showing the new one"
+            return 0, True
+        if st.st_size < self.pos:  # truncated
+            self.reload(); self.note = "file was truncated: reloaded"
+            return 0, True
+        if st.st_size == self.pos:
+            return 0, False
+        data = os.pread(self.fd, min(st.st_size - self.pos, 32 << 20), self.pos)
+        self.pos += len(data)
+        old_partial = bool(self.partial)
+        *full, part = (self.partial + data).split(b"\n")
+        self.partial = part
+        self.lines.extend(self.dec(b) for b in full)
+        return len(full), bool(full) or old_partial != bool(part) or bool(part)
+
+    def load_older(self):
+        """Read the chunk before start_off; → number of lines put in front (0 = nothing more)."""
+        if self.start_off <= 0 or self.pos - self.start_off >= MAX_LOADED:
+            return 0
+        new = max(0, self.start_off - TAIL)
+        data = os.pread(self.fd, self.start_off - new, new)
+        if new:
+            cut = data.find(b"\n") + 1
+            if cut <= 0:
+                return 0
+            new += cut; data = data[cut:]
+        add = [self.dec(b) for b in data.split(b"\n")[:-1]]  # ends with \n: last piece is empty
+        self.lines[0:0] = add
+        self.start_off = new
+        return len(add)
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def daemon(flag, path):
+    py, audio = os.environ.get("FTREE_PY") or sys.executable, os.environ.get("FTREE_AUDIO") or \
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-audio")
+    r = subprocess.run([py, audio, flag, path], capture_output=True, text=True)
+    return (r.stdout.strip().splitlines() or [r.stderr.strip() or ""])[-1]
+
+
+class Viewer:
+    def __init__(self, path):
+        self.path, self.name = path, os.path.basename(path)
+        self.log = Log(path)
+        self.follow = True
+        self.top = (0, 0)       # (line, wrapped row in it) when not following
+        self.wrap, self.hx = True, 0
+        self.new = 0            # lines that came in while paused
+        self.query, self.qdir, self.match = "", 1, None
+        self.msg, self.msg_t = "", 0
+        self.prev, self.prev_foot = None, None
+        self.cache = {}
+        self.size()
+
+    def size(self):
+        s = shutil.get_terminal_size()
+        self.W, self.H = max(10, s.columns), max(3, s.lines)
+        self.R = self.H - 1     # text rows; the last row is the footer
+        self.prev = self.prev_foot = None
+        self.cache.clear()
+
+    def say(self, m):
+        self.msg, self.msg_t = m, time.time() + 4
+
+    # ------------------------------------------------------------- rendering one line into rows
+    def rows(self, i):
+        line = self.log.item(i)
+        key = (line, self.wrap, self.hx, self.query, i == self.match)
+        r = self.cache.get(key)
+        if r is None:
+            if len(self.cache) > 4000:
+                self.cache.clear()
+            r = self.cache[key] = self.layout(line, i == self.match)
+        return r
+
+    def layout(self, line, current):
+        text = decorate(line)
+        chars, sgr, cur = [], [], ""
+        pos = 0
+        for m in ESC_RE.finditer(text):
+            self._chars(text[pos:m.start()], cur, chars, sgr)
+            seq = m.group(0)
+            if seq.endswith("m") and seq.startswith("\x1b["):
+                cur = "" if seq in ("\x1b[0m", "\x1b[m") else cur + seq
+            pos = m.end()
+        self._chars(text[pos:], cur, chars, sgr)
+        hits = set()
+        if self.query:
+            plain = "".join(chars)
+            flags = re.I if self.query == self.query.lower() else 0
+            for m in re.finditer(re.escape(self.query), plain, flags):
+                hits.update(range(m.start(), m.end()))
+        W = self.W
+        out, row, col, state, inrev = [], [], 0, None, False
+        hl = FG("amber") + REV if current else REV
+
+        def flush():
+            nonlocal row, col, state, inrev
+            # a full row must not end in \033[K: with autowrap off it would erase the last character
+            out.append("".join(row) + OFF + ("\033[K" if col < W else "")); row, col, state, inrev = [], 0, None, False
+        skip = 0 if self.wrap else self.hx
+        x = 0  # display column in the whole line (for nowrap: skip the first hx columns)
+        for n, (c, st) in enumerate(zip(chars, sgr)):
+            w = cw(c)
+            if not self.wrap:
+                if x < skip:
+                    x += w; continue
+                if x + w - skip > W:
+                    break
+                x += w
+            elif col + w > W:
+                flush()
+            if st != state:
+                row.append(OFF + st + (hl if inrev else "")); state = st
+            if (n in hits) != inrev:
+                inrev = not inrev
+                row.append(hl if inrev else OFF + st)
+            row.append(c); col += w
+        flush()
+        return out
+
+    @staticmethod
+    def _chars(s, st, chars, sgr):
+        col = 0
+        for c in s:
+            if c == "\t":
+                k = 8 - col % 8
+                chars.extend(" " * k); sgr.extend([st] * k); col += k
+            elif c < " " or c == "\x7f":
+                continue
+            else:
+                chars.append(c); sgr.append(st); col += 1
+
+    def nrows(self, i):
+        return len(self.rows(i))
+
+    # ------------------------------------------------------------- positions
+    def bottom_top(self):
+        """The top position that shows the end of the file."""
+        need, i = self.R, self.log.items() - 1
+        while i >= 0:
+            n = self.nrows(i)
+            if n >= need:
+                return (i, n - need)
+            need -= n; i -= 1
+        return (0, 0)
+
+    def frame(self):
+        top = self.bottom_top() if self.follow else self.top
+        i, sub, out = top[0], top[1], []
+        n = self.log.items()
+        while len(out) < self.R and i < n:
+            out.extend(self.rows(i)[sub:sub + self.R - len(out)]); i += 1; sub = 0
+        out += ["\033[K"] * (self.R - len(out))
+        return out
+
+    def at_end(self, top):
+        return top >= self.bottom_top()
+
+    def scroll(self, d):
+        """d rows down (+) or up (-)."""
+        if d < 0:
+            i, sub = self.bottom_top() if self.follow else self.top
+            if self.follow:
+                self.follow, self.new = False, 0
+            left = -d
+            while left > 0:
+                if sub >= left:
+                    sub -= left; left = 0; break
+                left -= sub + 1
+                if i == 0:
+                    got = self.log.load_older()
+                    if not got:
+                        sub = 0; break
+                    i += got
+                    self.adjust(got)
+                i -= 1; sub = self.nrows(i) - 1
+            self.top = (max(0, i), max(0, sub))
+            if self.top[0] < 50:  # get older text ready before the top is reached
+                got = self.log.load_older()
+                if got:
+                    self.adjust(got); self.top = (self.top[0] + got, self.top[1])
+        elif not self.follow:
+            i, sub = self.top
+            n = self.log.items()
+            left = d
+            while left > 0 and i < n:
+                rows = self.nrows(i)
+                if sub + left < rows:
+                    sub += left; left = 0
+                else:
+                    left -= rows - sub; i += 1; sub = 0
+            self.top = (min(i, max(0, n - 1)), sub)
+            if self.at_end(self.top):
+                self.follow, self.new = True, 0
+
+    def adjust(self, got):
+        if self.match is not None:
+            self.match += got
+
+    def goto_line(self, i):
+        self.follow = False
+        self.top = (max(0, i - 3), 0)
+        if self.at_end(self.top):
+            self.follow, self.new = True, 0
+
+    # ------------------------------------------------------------- search
+    def find(self, d):
+        if not self.query:
+            return
+        flags = re.I if self.query == self.query.lower() else 0
+        rx = re.compile(re.escape(self.query), flags)
+        if self.match is not None:
+            i = self.match + d
+        elif self.follow:
+            i = self.log.items() - 1 if d < 0 else self.log.items()
+        else:
+            i = self.top[0] if d > 0 else self.top[0] + self.R - 1
+        loaded = 0
+        while True:
+            n = self.log.items()
+            while 0 <= i < n:
+                if rx.search(self.log.item(i)):
+                    self.match = i; self.goto_line(i); return
+                i += d
+            if d < 0 and loaded < SEARCH_LOAD:
+                before = self.log.pos - self.log.start_off
+                got = self.log.load_older()
+                if got:
+                    loaded += self.log.pos - self.log.start_off - before
+                    self.adjust(got); self.top = (self.top[0] + got, self.top[1])
+                    i = got - 1; continue
+            break
+        more = " (searched the loaded part)" if self.log.start_off else ""
+        self.say(f"not found: {self.query}{more}")
+
+    # ------------------------------------------------------------- drawing
+    def footer(self):
+        lg = self.log
+        if self.follow:
+            mode = FG("mint") + BOLD + " ● LIVE " + OFF
+            mlen = 8
+        else:
+            t = f" ⏸ PAUSED · {self.new} new · G follow " if self.new else " ⏸ PAUSED · G follow "
+            mode = FG("amber") + BOLD + t + OFF
+            mlen = len(t)
+        info = f" {self.name} · {human(lg.size)}"
+        if lg.start_off:
+            info += f" · last {human(lg.size - lg.start_off)} loaded"
+        if not self.follow and lg.items():
+            info += f" · line {self.top[0] + 1}/{lg.items()}"
+        if not self.wrap:
+            info += " · nowrap ←/→"
+        if self.query:
+            info += f" · /{self.query}"
+        if lg.gone:
+            info += " · deleted"
+        right = self.msg if self.msg and time.time() < self.msg_t else "/ search · w wrap · e vim · D download · q close"
+        room = self.W - mlen - 1
+        if len(info) > room:
+            info = info[:max(0, room - 1)] + "…"
+        gap = room - len(info) - len(right) - 1
+        tail = (" " * gap + right + " ") if gap > 0 else ""
+        return mode + FG("dim") + info + tail + OFF + "\033[K"
+
+    def draw(self, force=False):
+        if force:
+            self.prev = self.prev_foot = None
+        new, foot = self.frame(), self.footer()
+        out, old = [], self.prev
+        if old is None:
+            out.append("\033[H\033[2J")
+            out += [f"\033[{r + 1};1H" + s for r, s in enumerate(new)]
+        elif new != old:
+            k = next((k for k in range(1, len(new) // 2 + 1) if old[k:] == new[:-k]), 0)
+            if k:  # content moved up k rows (new lines while following): let the terminal scroll
+                out.append(f"\033[1;{self.R}r\033[{self.R};1H" + "\n" * k + "\033[r")
+                out += [f"\033[{r + 1};1H" + new[r] for r in range(self.R - k, self.R)]
+            else:
+                out += [f"\033[{r + 1};1H" + new[r] for r in range(self.R) if new[r] != old[r]]
+        if foot != self.prev_foot:
+            out.append(f"\033[{self.H};1H{OFF}" + foot)
+        if out:
+            sys.stdout.write("".join(out)); sys.stdout.flush()
+        self.prev, self.prev_foot = new, foot
+
+    # ------------------------------------------------------------- input
+    def prompt(self, ch):
+        """Search prompt in the footer: Enter runs, Esc cancels."""
+        q = ""
+        while True:
+            sys.stdout.write(f"\033[{self.H};1H{OFF}\033[K{ch}{q}\033[?25h"); sys.stdout.flush()
+            k = read_key()
+            if k in ("enter",):
+                break
+            if k in ("esc", "\x03"):
+                q = None; break
+            if k in ("\x7f", "\x08"):
+                if not q:
+                    q = None; break
+                q = q[:-1]
+            elif len(k) == 1 and k >= " ":
+                q += k
+        sys.stdout.write("\033[?25l"); sys.stdout.flush()
+        self.prev_foot = None
+        return q
+
+
+_buf = b""
+
+
+def read_key(timeout=None):
+    """One key: a character, 'up'/'down'/…, ('wheel', ±1), 'enter', 'esc', or None on timeout."""
+    global _buf
+    fd = sys.stdin.fileno()
+    if not _buf:
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return None
+        _buf = os.read(fd, 4096)
+        if not _buf:
+            raise EOFError
+    if _buf == b"\x1b":  # lone Esc, or the start of a sequence split by the link
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            _buf += os.read(fd, 4096)
+    b = _buf
+    if b.startswith(b"\x1b[<"):
+        m = re.match(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])", b)
+        if m:
+            _buf = b[m.end():]
+            btn = int(m.group(1))
+            if m.group(4) == b"M" and btn in (64, 65):
+                return ("wheel", -1 if btn == 64 else 1)
+            return "mouse"
+    seqs = {b"\x1b[A": "up", b"\x1b[B": "down", b"\x1b[C": "right", b"\x1b[D": "left", b"\x1bOA": "up",
+            b"\x1bOB": "down", b"\x1bOC": "right", b"\x1bOD": "left", b"\x1b[5~": "pgup", b"\x1b[6~": "pgdn",
+            b"\x1b[H": "home", b"\x1b[F": "end", b"\x1bOH": "home", b"\x1bOF": "end", b"\x1b[1~": "home",
+            b"\x1b[4~": "end", b"\x1b[7~": "home", b"\x1b[8~": "end"}
+    for s, name in seqs.items():
+        if b.startswith(s):
+            _buf = b[len(s):]
+            return name
+    if b.startswith(b"\x1b["):  # other CSI (incl. CSI u Shift+letter from tmux extended keys)
+        m = re.match(rb"\x1b\[([0-9;:?]*)([ -/]*[@-~])", b)
+        if m:
+            _buf = b[m.end():]
+            p = m.group(1).split(b";")
+            if m.group(2) == b"u" and p[0].isdigit():
+                return chr(int(p[0]))
+            if m.group(2) == b"~" and len(p) == 3 and p[0] == b"27":
+                return chr(int(p[2]))
+            return "?seq"
+    if b.startswith(b"\x1b"):
+        _buf = b[1:]
+        return "esc"
+    if b[:1] in (b"\r", b"\n"):
+        _buf = b[1:]
+        return "enter"
+    for n in range(1, 5):  # one UTF-8 character
+        try:
+            c = b[:n].decode()
+            _buf = b[n:]
+            return c
+        except UnicodeDecodeError:
+            continue
+    _buf = b[1:]
+    return "?"
+
+
+def term_on():
+    sys.stdout.write("\033[?1049h\033[?25l\033[?7l\033[?1000h\033[?1006h"); sys.stdout.flush()
+
+
+def term_off():
+    sys.stdout.write(f"{OFF}\033[r\033[?1000l\033[?1006l\033[?7h\033[?25h\033[?1049l"); sys.stdout.flush()
+
+
+def main(path):
+    v = Viewer(path)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    resized = []
+    signal.signal(signal.SIGWINCH, lambda *_: resized.append(1))
+    try:
+        tty.setcbreak(fd)
+        term_on()
+        v.draw(True)
+        last = time.time()
+        while True:
+            k = read_key(max(0.0, POLL - (time.time() - last)))
+            if resized:
+                resized.clear(); v.size(); v.draw(True)
+            if time.time() - last >= POLL:
+                last = time.time()
+                n, changed = v.log.poll()
+                if not v.follow:
+                    v.new += n
+                if v.log.note:  # rotated / truncated / deleted: say it once, start over at the end
+                    v.say(v.log.note); v.log.note = ""
+                    if not v.log.gone:
+                        v.follow, v.new, v.match = True, 0, None
+                if changed and v.top[0] >= v.log.items():
+                    v.top = (max(0, v.log.items() - 1), 0)
+                v.draw()
+            if k is None:
+                continue
+            page = max(1, v.R - 2)
+            if k in ("q", "Q", "esc", "\x03"):
+                break
+            elif k in ("j", "down", "\x0e"):
+                v.scroll(1)
+            elif k in ("k", "up", "\x10"):
+                v.scroll(-1)
+            elif isinstance(k, tuple):
+                v.scroll(3 * k[1])
+            elif k in (" ", "f", "pgdn", "\x06"):
+                v.scroll(page)
+            elif k in ("b", "pgup", "\x02"):
+                v.scroll(-page)
+            elif k == "\x04":
+                v.scroll(v.R // 2)
+            elif k == "\x15":
+                v.scroll(-(v.R // 2))
+            elif k in ("g", "home", "<"):
+                v.follow, v.new, v.top = False, 0, (0, 0)
+                got = v.log.load_older()
+                if got:
+                    v.adjust(got)
+                elif v.log.start_off:
+                    v.say(f"loaded {human(MAX_LOADED)}: older part not shown")
+            elif k in ("G", "end", "F", ">"):
+                v.follow, v.new = True, 0
+            elif k == "w":
+                v.wrap = not v.wrap; v.hx = 0
+                v.top = (v.top[0], 0)
+                v.say("wrap on" if v.wrap else "wrap off · ←/→ scroll sideways")
+            elif k in ("left", "h") and not v.wrap:
+                v.hx = max(0, v.hx - 8)
+            elif k in ("right", "l") and not v.wrap:
+                v.hx += 8
+            elif k in ("/", "?"):
+                q = v.prompt(k)
+                if q:
+                    v.query, v.qdir, v.match = q, (1 if k == "/" else -1), None
+                    v.find(v.qdir)
+                elif q == "" and v.query:
+                    v.find(v.qdir)
+            elif k == "n":
+                v.find(v.qdir) if v.query else v.say("no search yet: / or ?")
+            elif k == "N":
+                v.find(-v.qdir) if v.query else v.say("no search yet: / or ?")
+            elif k == "e":
+                if v.log.size > 200_000_000:
+                    v.say("too big for vim")
+                else:
+                    term_off(); termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                    subprocess.run(["vim", "--cmd", f"source {PREVIEW_VIM}", path])
+                    tty.setcbreak(fd); term_on(); v.size()
+            elif k == "D":
+                v.say(daemon("--fetch", path) or "download started")
+            elif k == "\x0c":
+                v.size()
+            else:
+                continue
+            v.draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        term_off()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit()
+    try:
+        main(sys.argv[1])
+    except (KeyboardInterrupt, EOFError):
+        pass
+    except OSError as e:
+        print(f"ftree-log: {e}\n\npress any key")
+        try:
+            tty.setcbreak(0); os.read(0, 16)
+        except OSError:
+            pass
+        sys.exit(1)

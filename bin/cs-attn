@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""cs-attn — flag a tmux pane whose Claude needs you (tab pill + amber/mint pane border + faint tint).
+
+Called by Claude Code hooks (~/.claude/settings.json) with the hook JSON on stdin, inside the claude pane
+($TMUX_PANE), and by tmux's pane-focus-in hook (`cs-attn clear %ID`).
+
+  cs-attn notify   Notification hook: permission prompt / question → wait   (idle "waiting for input" ignored)
+  cs-attn ask      PreToolUse AskUserQuestion / ExitPlanMode → wait
+  cs-attn stop     Stop hook: turn finished → wait if the last reply asks you something / wants a go-ahead,
+                   else done
+  cs-attn resume   PostToolUse: clears a wait (you approved / answered); a done stays
+  cs-attn clear [PANE]   UserPromptSubmit, pane focus: clear
+
+State: pane option @attn = wait | done; window option @w_attn = strongest of its panes (wait > done).
+Looks come from ~/.tmux.conf (@attn_tab, pane-border-style) using per-person @t_* colours; the tint is a
+per-pane window-style set here.
+"""
+import os
+import subprocess
+import sys
+
+
+def tmux(*args):
+    try:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+
+
+def watching(pane):
+    """True when this pane is what the person is looking at right now (no point flagging it)."""
+    info = tmux("display", "-p", "-t", pane, "#{pane_active}#{window_active}#{session_attached}|#{session_id}")
+    head, _, sid = info.strip().partition("|")
+    if not head.startswith("11") or head[2:] in ("", "0"):
+        return False
+    return "focused" in tmux("list-clients", "-t", sid, "-F", "#{client_flags}")
+
+
+def refresh_window(pane):
+    win = tmux("display", "-p", "-t", pane, "#{window_id}").strip()
+    if not win:
+        return
+    states = tmux("list-panes", "-t", win, "-F", "#{@attn}").split()
+    best = "wait" if "wait" in states else "done" if "done" in states else ""
+    if best:
+        tmux("set-option", "-w", "-t", win, "@w_attn", best)
+    else:
+        tmux("set-option", "-wu", "-t", win, "@w_attn", ";", "set-option", "-wu", "-t", win, "@attn_ph")
+    # session flag: the 2 s status job (cs-vibe status-right) pulses borders only while this is set
+    sess = tmux("display", "-p", "-t", pane, "#{session_id}").strip()
+    if sess:
+        waits = "wait" in tmux("list-windows", "-t", sess, "-F", "#{@w_attn}").split()
+        tmux(*(["set-option", "-t", sess, "@s_attn", "wait"] if waits else ["set-option", "-u", "-t", sess, "@s_attn"]))
+    tmux("refresh-client", "-S")
+
+
+def set_state(pane, state):
+    if state and watching(pane):
+        state = ""
+    cur = tmux("display", "-p", "-t", pane, "#{@attn}").strip()
+    if cur == state:
+        return
+    if state:
+        # literal colour, set per pane: setting the option makes tmux redraw the pane (a format in the
+        # global window-style was cached and the tint stuck after clearing)
+        tint = tmux("display", "-p", "-t", pane, "#{@t_tint_%s}" % state).strip()
+        tmux("set-option", "-p", "-t", pane, "@attn", state, ";",
+             *(["set-option", "-p", "-t", pane, "window-style", "bg=" + tint] if tint else []))
+    else:
+        tmux("set-option", "-pu", "-t", pane, "@attn", ";", "set-option", "-pu", "-t", pane, "window-style")
+    refresh_window(pane)
+
+
+def hook_input():
+    try:
+        import json
+        return json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return {}
+
+
+def last_reply(data):
+    txt = data.get("last_assistant_message")
+    if isinstance(txt, str) and txt.strip():
+        return txt
+    path = data.get("transcript_path") or ""
+    try:
+        import json
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        for line in reversed(lines):
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            msg = rec.get("message") or {}
+            if rec.get("type") != "assistant" or msg.get("role") != "assistant":
+                continue
+            parts = [c.get("text", "") for c in msg.get("content") or [] if isinstance(c, dict) and c.get("type") == "text"]
+            if any(p.strip() for p in parts):
+                return "\n".join(parts)
+    except Exception:
+        pass
+    return ""
+
+
+ASKS = (r"\b(go[- ]ahead|shall i|should i|want me to|do you want|would you like|let me know|confirm|"
+        r"ok(ay)? to|approve|your call|say (the word|go|yes)|which (one|option|do you)|prefer|"
+        r"waiting (for|on) (you|your)|before i (build|start|restart|deploy|go)|can i|may i|green light|"
+        r"sign[- ]off|reply with|tell me)\b")
+
+
+def asks_something(text):
+    """Does the end of Claude's reply ask a question or wait for a go-ahead?"""
+    import re
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)          # code blocks don't count
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    tail = lines[-6:]
+    if any(l.rstrip("*_` )").endswith("?") for l in tail):
+        return True
+    return bool(re.search(ASKS, " ".join(tail).lower()))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    pane = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("TMUX_PANE", "")
+    if not pane or not cmd:
+        return
+    if cmd == "clear":
+        set_state(pane, "")
+    elif cmd == "resume":
+        if tmux("display", "-p", "-t", pane, "#{@attn}").strip() == "wait":
+            set_state(pane, "")
+    elif cmd == "ask":
+        set_state(pane, "wait")
+    elif cmd == "notify":
+        data = hook_input()
+        kind = str(data.get("notification_type") or "")
+        msg = str(data.get("message") or "").lower()
+        if kind == "idle_prompt" or "waiting for your input" in msg or kind == "auth_success":
+            return
+        set_state(pane, "wait")
+    elif cmd == "stop":
+        data = hook_input()
+        set_state(pane, "wait" if asks_something(last_reply(data)) else "done")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

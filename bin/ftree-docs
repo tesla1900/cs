@@ -1,0 +1,937 @@
+#!/usr/bin/python3
+"""ftree-docs — Word / OpenDocument / Excel / PowerPoint / PDF files for ftree's previews.
+
+  ftree-docs FILE            print the document as HTML
+  ftree-docs FILE --page     write it to ~/.cache/ftree/docs/<key>/<name>.html (pictures inline) and print
+                             that path: b in ftree shows it in the browser tab
+ftree-render imports this for the text view (Enter in ftree): the same HTML read as text, spreadsheets
+as a grid, PDFs as the text of each page.
+.docx .docm .dotx .odt · .xlsx .xlsm .ods · .pptx .ppsx .odp · .pdf. Old binary .doc/.xls/.ppt are not read.
+Standard library only (zipfile + XML); PDFs use pypdf from ~/.local/lib/ftree-py.
+"""
+import base64, datetime, hashlib, html, mimetypes, os, posixpath, re, sys, zipfile
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/ftree-py"))
+
+WORD = {"docx", "docm", "dotx", "dotm"}
+SHEET = {"xlsx", "xlsm", "xltx", "ods"}
+SLIDES = {"pptx", "pptm", "ppsx", "potx", "odp"}
+EXTS = WORD | SHEET | SLIDES | {"odt", "pdf"}
+CACHE = os.path.expanduser("~/.cache/ftree/docs")
+WEB_IMG = {"png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"}  # what a browser shows; emf/wmf aren't
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+V = "urn:schemas-microsoft-com:vml"
+M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+PR = "http://schemas.openxmlformats.org/package/2006/relationships"
+ODF = "urn:oasis:names:tc:opendocument:xmlns:"
+TX, TB, DR, OF, ST, FO, PS = (ODF + n for n in ("text:1.0", "table:1.0", "drawing:1.0", "office:1.0", "style:1.0",
+                                                "xsl-fo-compatible:1.0", "presentation:1.0"))
+XL = "http://www.w3.org/1999/xlink"
+
+
+def q(ns, tag):
+    return f"{{{ns}}}{tag}"
+
+
+def ext(path):
+    name = os.path.basename(path)
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def esc(s):
+    return html.escape(s, quote=False)
+
+
+class Pkg:
+    """A zip package (OOXML / ODF): parts, relationships, pictures."""
+    def __init__(self, path, embed):
+        self.z = zipfile.ZipFile(path)
+        self.names = set(self.z.namelist())
+        self.embed = embed  # True: pictures inline as data: URIs (browser); False: a 🖼 placeholder (text view)
+
+    def xml(self, part):
+        return ET.fromstring(self.z.read(part)) if part in self.names else None
+
+    def rels(self, part):
+        d, n = posixpath.split(part)
+        out = {}
+        root = self.xml(posixpath.join(d, "_rels", n + ".rels"))
+        for r in root if root is not None else ():
+            tgt = r.get("Target") or ""
+            if r.get("TargetMode") != "External":
+                tgt = tgt.lstrip("/") if tgt.startswith("/") else posixpath.normpath(posixpath.join(d, tgt))
+            out[r.get("Id")] = (tgt, (r.get("Type") or "").rsplit("/", 1)[-1])
+        return out
+
+    def img(self, part, alt):
+        alt = alt or posixpath.basename(part or "") or "picture"
+        if re.fullmatch(r"[\w .-]+\.(png|jpe?g|gif|emf|wmf|svg|tiff?|bmp|webp)", alt, re.I) or re.fullmatch(r"(Picture|Image|Graphic) \d+", alt):
+            alt = "picture"  # a stored file name / Office's default name says nothing
+        if not self.embed or part not in self.names or ext(part) not in WEB_IMG:
+            return f'<img alt="{html.escape(alt)}">'
+        data = self.z.read(part)
+        if len(data) > 15_000_000:
+            return f'<img alt="{html.escape(alt)} (too large to show)">'
+        mime = mimetypes.guess_type(part)[0] or "image/png"
+        return f'<img alt="{html.escape(alt)}" src="data:{mime};base64,{base64.b64encode(data).decode()}">'
+
+
+def tidy(s):
+    """Join runs split only by Word's bookkeeping (<b>a</b><b>b</b>), drop leading / trailing breaks and empty
+    formatting; '' when nothing visible is left."""
+    s = re.sub(r"</(strong|em|u|s|sup|sub)><\1>", "", s)
+    s = re.sub(r"<(strong|em|u|s)>(\s*)</\1>", r"\2", s)
+    s = re.sub(r"^(\s|<br>)+|(\s|<br>)+$", "", s)
+    return s if re.sub(r"<[^>]+>", "", s).strip() or "<img" in s else ""
+
+
+def fmt(text, b=False, i=False, u=False, s=False, sup=False, sub=False):
+    if not text:
+        return ""
+    if sup:
+        text = f"<sup>{text}</sup>"
+    if sub:
+        text = f"<sub>{text}</sub>"
+    if s:
+        text = f"<s>{text}</s>"
+    if u:
+        text = f"<u>{text}</u>"
+    if i:
+        text = f"<em>{text}</em>"
+    if b:
+        text = f"<strong>{text}</strong>"
+    return text
+
+
+class Lists:
+    """Turns a run of numbered / bulleted paragraphs into nested <ul>/<ol> (stray-nested, as browsers allow)."""
+    def __init__(self, out):
+        self.out, self.stack = out, []
+
+    def item(self, level, tag, body):
+        while len(self.stack) > level + 1:
+            self.out.append(f"</{self.stack.pop()}>")
+        if len(self.stack) == level + 1 and self.stack[-1] != tag:
+            self.out.append(f"</{self.stack.pop()}>")
+        while len(self.stack) < level + 1:
+            self.stack.append(tag)
+            self.out.append(f"<{tag}>")
+        self.out.append(f"<li>{body}</li>")
+
+    def close(self):
+        while self.stack:
+            self.out.append(f"</{self.stack.pop()}>")
+
+
+# ---------------------------------------------------------------- Word (.docx)
+
+def on(el, tag):
+    """A Word toggle property (<w:b/>, <w:i w:val="0"/>) on a run / paragraph property element."""
+    x = el.find(q(W, tag)) if el is not None else None
+    return x is not None and x.get(q(W, "val"), "true") not in ("0", "false", "off", "none")
+
+
+class Docx:
+    def __init__(self, pkg):
+        self.p = pkg
+        self.rel = pkg.rels("word/document.xml")
+        self.styles, self.num_fmt, self.foot = {}, {}, []
+        st = pkg.xml("word/styles.xml")
+        for s in st.iter(q(W, "style")) if st is not None else ():
+            name = s.find(q(W, "name"))
+            based = s.find(q(W, "basedOn"))
+            ppr = s.find(q(W, "pPr"))
+            lvl = ppr.find(q(W, "outlineLvl")) if ppr is not None else None
+            num = ppr.find(q(W, "numPr")) if ppr is not None else None
+            self.styles[s.get(q(W, "styleId"))] = {
+                "name": (name.get(q(W, "val")) if name is not None else "").lower(),
+                "based": based.get(q(W, "val")) if based is not None else None,
+                "outline": int(lvl.get(q(W, "val"))) if lvl is not None and (lvl.get(q(W, "val")) or "").isdigit() else None,
+                "num": num}
+        nb = pkg.xml("word/numbering.xml")
+        if nb is not None:
+            abstract = {}
+            for a in nb.iter(q(W, "abstractNum")):
+                abstract[a.get(q(W, "abstractNumId"))] = {
+                    lv.get(q(W, "ilvl")): (lv.find(q(W, "numFmt")).get(q(W, "val")) if lv.find(q(W, "numFmt")) is not None else "bullet")
+                    for lv in a.iter(q(W, "lvl"))}
+            for n in nb.iter(q(W, "num")):
+                a = n.find(q(W, "abstractNumId"))
+                if a is not None:
+                    self.num_fmt[n.get(q(W, "numId"))] = abstract.get(a.get(q(W, "val")), {})
+
+    def style_chain(self, sid):
+        seen = []
+        while sid and sid in self.styles and sid not in seen and len(seen) < 8:
+            seen.append(sid)
+            yield self.styles[sid]
+            sid = self.styles[sid]["based"]
+
+    def heading(self, ppr):
+        sid = ppr.find(q(W, "pStyle")).get(q(W, "val")) if ppr is not None and ppr.find(q(W, "pStyle")) is not None else None
+        lvl = ppr.find(q(W, "outlineLvl")) if ppr is not None else None
+        if lvl is not None and (lvl.get(q(W, "val")) or "").isdigit() and int(lvl.get(q(W, "val"))) < 6:
+            return int(lvl.get(q(W, "val"))) + 1
+        for s in self.style_chain(sid):
+            m = re.match(r"heading (\d)", s["name"])
+            if m:
+                return min(int(m.group(1)), 6)
+            if s["name"] == "title":
+                return 1
+            if s["outline"] is not None and s["outline"] < 6:
+                return s["outline"] + 1
+        return 0
+
+    def numbering(self, ppr):
+        num = ppr.find(q(W, "numPr")) if ppr is not None else None
+        if num is None and ppr is not None and ppr.find(q(W, "pStyle")) is not None:
+            for s in self.style_chain(ppr.find(q(W, "pStyle")).get(q(W, "val"))):
+                if s["num"] is not None:
+                    num = s["num"]; break
+        if num is None:
+            return None
+        nid = num.find(q(W, "numId"))
+        nid = nid.get(q(W, "val")) if nid is not None else None
+        if not nid or nid == "0":
+            return None
+        il = num.find(q(W, "ilvl"))
+        il = il.get(q(W, "val")) if il is not None else "0"
+        f = self.num_fmt.get(nid, {}).get(il, "bullet")
+        return min(int(il) if il.isdigit() else 0, 8), ("ul" if f in ("bullet", "none") else "ol")
+
+    def inline(self, el):
+        """HTML for the runs inside a paragraph (or hyperlink / insertion / field / content control)."""
+        out = []
+        for k in el:
+            t = k.tag
+            if t == q(W, "r"):
+                out.append(self.run(k))
+            elif t == q(W, "hyperlink"):
+                body = self.inline(k)
+                href = self.rel.get(k.get(q(R, "id")), ("", ""))[0] if k.get(q(R, "id")) else ""
+                out.append(f'<a href="{html.escape(href)}">{body}</a>' if href and body.strip() else body)
+            elif t in (q(W, "del"), q(W, "moveFrom"), q(W, "pPr"), q(W, "rPr")):
+                continue
+            elif t == q(M, "oMath") or t == q(M, "oMathPara"):
+                out.append("<em>" + esc("".join(x.text or "" for x in k.iter(q(M, "t")))) + "</em>")
+            else:  # ins, smartTag, fldSimple, sdt/sdtContent, customXml...
+                out.append(self.inline(k))
+        return "".join(out)
+
+    def run(self, r):
+        rpr = r.find(q(W, "rPr"))
+        va = rpr.find(q(W, "vertAlign")).get(q(W, "val")) if rpr is not None and rpr.find(q(W, "vertAlign")) is not None else ""
+        style = dict(b=on(rpr, "b"), i=on(rpr, "i"), s=on(rpr, "strike") or on(rpr, "dstrike"),
+                     u=rpr is not None and rpr.find(q(W, "u")) is not None and rpr.find(q(W, "u")).get(q(W, "val")) not in ("none", None),
+                     sup=va == "superscript", sub=va == "subscript")
+        out, text = [], []
+
+        def flush():
+            if text:
+                out.append(fmt(esc("".join(text)), **style)); text.clear()
+        for k in r:
+            t = k.tag
+            if t == q(W, "t"):
+                text.append(k.text or "")
+            elif t == q(W, "tab"):
+                text.append("\t")
+            elif t in (q(W, "noBreakHyphen"), q(W, "softHyphen")):
+                text.append("-" if t == q(W, "noBreakHyphen") else "")
+            elif t in (q(W, "br"), q(W, "cr")):
+                flush(); out.append("<br>")
+            elif t in (q(W, "footnoteReference"), q(W, "endnoteReference")):
+                flush(); out.append(f"<sup>[{k.get(q(W, 'id'))}]</sup>")
+            elif t == q(W, "drawing") or t == q(W, "pict") or t == q(W, "object"):
+                flush(); out.append(self.picture(k))
+            elif t == q(W, "sym"):
+                c = k.get(q(W, "char")) or ""
+                try:
+                    text.append(chr(int(c, 16) - 0xF000 if int(c, 16) >= 0xF000 else int(c, 16)))
+                except ValueError:
+                    pass
+            elif t == q(W, "AlternateContent") or t.endswith("}AlternateContent"):
+                flush(); out.append(self.picture(k))
+        flush()
+        return "".join(out)
+
+    def picture(self, el):
+        for blip in el.iter(q(A, "blip")):
+            rid = blip.get(q(R, "embed")) or blip.get(q(R, "link"))
+            doc = next(el.iter(q(WP, "docPr")), None)
+            alt = (doc.get("descr") or doc.get("title") or doc.get("name")) if doc is not None else ""
+            return self.p.img(self.rel.get(rid, ("", ""))[0], alt)
+        for im in el.iter(q(V, "imagedata")):
+            return self.p.img(self.rel.get(im.get(q(R, "id")), ("", ""))[0], im.get("title") or "")
+        return ""
+
+    def blocks(self, body, out):
+        lists = Lists(out)
+        for el in body:
+            t = el.tag
+            if t == q(W, "p"):
+                ppr = el.find(q(W, "pPr"))
+                content = tidy(self.inline(el))
+                num = self.numbering(ppr)
+                if num and content:
+                    lists.item(num[0], num[1], content); continue
+                lists.close()
+                if not content:
+                    continue
+                h = self.heading(ppr)
+                out.append(f"<h{h}>{content}</h{h}>" if h else f"<p>{content}</p>")
+            elif t == q(W, "tbl"):
+                lists.close(); self.table(el, out)
+            elif t in (q(W, "sdt"), q(W, "sdtContent"), q(W, "customXml"), q(W, "ins")):
+                lists.close(); self.blocks(el, out)
+        lists.close()
+
+    def table(self, tbl, out):
+        out.append("<table>")
+        rows = [tr for x in tbl for tr in ([x] if x.tag == q(W, "tr") else x.iter(q(W, "tr")) if x.tag == q(W, "sdt") else ())]
+        for n, tr in enumerate(rows):
+            cells = []
+            for tc in tr.findall(q(W, "tc")) + [c for sdt in tr.findall(q(W, "sdt")) for c in sdt.iter(q(W, "tc"))]:
+                pr = tc.find(q(W, "tcPr"))
+                span = pr.find(q(W, "gridSpan")) if pr is not None else None
+                span = int(span.get(q(W, "val"))) if span is not None and (span.get(q(W, "val")) or "").isdigit() else 1
+                vm = pr.find(q(W, "vMerge")) if pr is not None else None
+                inner = []
+                if not (vm is not None and vm.get(q(W, "val")) in (None, "continue")):
+                    self.blocks(tc, inner)
+                tag = "th" if n == 0 else "td"
+                cells.append(f"<{tag}{f' colspan={span}' if span > 1 else ''}>{''.join(inner)}</{tag}>")
+            out.append("<tr>" + "".join(cells) + "</tr>")
+        out.append("</table>")
+
+    def notes(self, part, tag, title, out):
+        root = self.p.xml(part)
+        if root is None:
+            return
+        saved, self.rel = self.rel, self.p.rels(part)
+        items = []
+        for n in root.findall(q(W, tag)):
+            if n.get(q(W, "type")) in ("separator", "continuationSeparator", "continuationNotice"):
+                continue
+            inner = []
+            self.blocks(n, inner)
+            body = re.sub(r"</?p>", " ", "".join(inner)).strip()
+            if body:
+                items.append(f"<li>[{n.get(q(W, 'id'))}] {body}</li>")
+        self.rel = saved
+        if items:
+            out.append(f"<hr><h4>{title}</h4><ul>{''.join(items)}</ul>")
+
+    def html(self):
+        root = self.p.xml("word/document.xml")
+        body = root.find(q(W, "body"))
+        out = []
+        self.blocks(body, out)
+        self.notes("word/footnotes.xml", "footnote", "Footnotes", out)
+        self.notes("word/endnotes.xml", "endnote", "Endnotes", out)
+        return "\n".join(out)
+
+
+# ---------------------------------------------------------------- OpenDocument (.odt / .odp / .ods)
+
+class Odf:
+    def __init__(self, pkg):
+        self.p = pkg
+        self.root = pkg.xml("content.xml")
+        self.span, self.list_kind = {}, {}
+        for doc in (pkg.xml("styles.xml"), self.root):
+            if doc is None:
+                continue
+            for s in doc.iter(q(ST, "style")):
+                tp = s.find(q(ST, "text-properties"))
+                if tp is not None:
+                    self.span[s.get(q(ST, "name"))] = dict(
+                        b=tp.get(q(FO, "font-weight")) in ("bold", "600", "700", "800", "900"),
+                        i=tp.get(q(FO, "font-style")) == "italic",
+                        u=tp.get(q(ST, "text-underline-style")) not in (None, "none"),
+                        s=tp.get(q(ST, "text-line-through-style")) not in (None, "none"))
+            for ls in doc.iter(q(TX, "list-style")):
+                first = next(iter(ls), None)
+                self.list_kind[ls.get(q(ST, "name"))] = "ol" if first is not None and first.tag == q(TX, "list-level-style-number") else "ul"
+
+    def inline(self, el):
+        out = [esc(el.text or "")]
+        for k in el:
+            t = k.tag
+            if t == q(TX, "span"):
+                out.append(fmt(self.inline(k), **self.span.get(k.get(q(TX, "style-name")), {})))
+            elif t == q(TX, "a"):
+                body = self.inline(k)
+                href = k.get(q(XL, "href")) or ""
+                out.append(f'<a href="{html.escape(href)}">{body}</a>' if href else body)
+            elif t == q(TX, "s"):
+                out.append(" " * int(k.get(q(TX, "c")) or 1))
+            elif t == q(TX, "tab"):
+                out.append("\t")
+            elif t == q(TX, "line-break"):
+                out.append("<br>")
+            elif t == q(TX, "note"):
+                cit = k.find(q(TX, "note-citation"))
+                out.append(f"<sup>[{esc(cit.text or '') if cit is not None else '*'}]</sup>")
+            elif t == q(DR, "frame"):
+                out.append(self.frame(k))
+            elif t in (q(TX, "bookmark"), q(TX, "bookmark-start"), q(TX, "bookmark-end"), q(TX, "soft-page-break"),
+                       q(OF, "annotation")):
+                pass
+            else:
+                out.append(self.inline(k))
+            out.append(esc(k.tail or ""))
+        return "".join(out)
+
+    def frame(self, f):
+        im = f.find(q(DR, "image"))
+        if im is not None:
+            title = next((x for x in (f.find(q("urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", t)) for t in ("title", "desc"))
+                          if x is not None), None)
+            return self.p.img((im.get(q(XL, "href")) or "").lstrip("./"), (title.text if title is not None else "") or f.get(q(DR, "name")))
+        box = f.find(q(DR, "text-box"))
+        if box is not None:
+            inner = []
+            self.blocks(box, inner)
+            return " ".join(re.sub(r"</?(p|h\d)>", " ", x) for x in inner)
+        if f.find(q(DR, "object")) is not None:
+            return "<em>[chart / object]</em>"
+        return ""
+
+    def blocks(self, el, out, level=0, kind=None):
+        for k in el:
+            t = k.tag
+            if t == q(TX, "h"):
+                lv = min(int(k.get(q(TX, "outline-level")) or 1), 6)
+                body = self.inline(k).strip()
+                if body:
+                    out.append(f"<h{lv}>{body}</h{lv}>")
+            elif t == q(TX, "p"):
+                body = tidy(self.inline(k))
+                if body:
+                    out.append(f"<p>{body}</p>")
+            elif t == q(TX, "list"):
+                tag = kind or self.list_kind.get(k.get(q(TX, "style-name")), "ul")
+                out.append(f"<{tag}>")
+                for li in k:
+                    if li.tag in (q(TX, "list-item"), q(TX, "list-header")):
+                        inner = []
+                        self.blocks(li, inner, level + 1, tag)
+                        out.append("<li>" + "".join(inner) + "</li>")
+                out.append(f"</{tag}>")
+            elif t == q(TB, "table"):
+                self.table(k, out)
+            elif t == q(DR, "frame"):
+                body = self.frame(k)
+                if body.strip():
+                    out.append(f"<p>{body}</p>")
+            elif t in (q(TX, "sequence-decls"), q(TX, "variable-decls"), q(OF, "forms"), q(TX, "tracked-changes"),
+                       q(OF, "annotation")):
+                continue
+            else:  # section, index bodies, table-of-content, ...
+                self.blocks(k, out, level, kind)
+
+    def table(self, tb, out):
+        out.append("<table>")
+        for n, row in enumerate(tb.iter(q(TB, "table-row"))):
+            cells = []
+            for c in row:
+                if c.tag not in (q(TB, "table-cell"), q(TB, "covered-table-cell")):
+                    continue
+                inner = []
+                self.blocks(c, inner)
+                span = c.get(q(TB, "number-columns-spanned"))
+                tag = "th" if n == 0 else "td"
+                cells.append(f"<{tag}{f' colspan={span}' if span and span != '1' else ''}>{''.join(inner)}</{tag}>")
+            out.append("<tr>" + "".join(cells) + "</tr>")
+        out.append("</table>")
+
+    def text_html(self):
+        out = []
+        self.blocks(self.root.find(q(OF, "body")).find(q(OF, "text")), out)
+        return "\n".join(out)
+
+    def slides_html(self):
+        out = []
+        pres = self.root.find(q(OF, "body")).find(q(OF, "presentation"))
+        for n, page in enumerate(pres.findall(q(DR, "page")), 1):
+            title, body = "", []
+            for f in page.iter(q(DR, "frame")):
+                cls = f.get(q(PS, "class"))
+                if cls == "title" and not title:
+                    title = re.sub(r"<[^>]+>", " ", self.frame(f)).strip()
+                elif cls in ("page-number", "footer", "date-time", "header"):
+                    continue
+                elif f.find(q(DR, "text-box")) is not None:
+                    self.blocks(f.find(q(DR, "text-box")), body)
+                else:
+                    x = self.frame(f)
+                    if x:
+                        body.append(f"<p>{x}</p>")
+            notes = page.find(q(PS, "notes"))
+            note = []
+            if notes is not None:
+                for f in notes.iter(q(DR, "frame")):
+                    if f.get(q(PS, "class")) == "notes" and f.find(q(DR, "text-box")) is not None:
+                        self.blocks(f.find(q(DR, "text-box")), note)
+            out.append(slide_html(n, title or page.get(q(DR, "name")) or "", body, note, False))
+        return "\n".join(out)
+
+    def sheets(self, max_rows):
+        out = []
+        sheet = self.root.find(q(OF, "body")).find(q(OF, "spreadsheet"))
+        for tb in sheet.findall(q(TB, "table")):
+            rows, total = [], 0
+            for row in tb.iter(q(TB, "table-row")):
+                vals = []
+                for c in row:
+                    if c.tag not in (q(TB, "table-cell"), q(TB, "covered-table-cell")):
+                        continue
+                    txt = "\n".join(re.sub(r"<[^>]+>", "", self.inline(p)) for p in c.findall(q(TX, "p")))
+                    rep = int(c.get(q(TB, "number-columns-repeated")) or 1)
+                    vals.extend([html.unescape(txt)] * min(rep, 1 if not txt else 200))
+                while vals and not vals[-1]:
+                    vals.pop()
+                rep = int(row.get(q(TB, "number-rows-repeated")) or 1)
+                for _ in range(min(rep, 1 if not vals else 10_000)):
+                    total += 1
+                    if len(rows) < max_rows:
+                        rows.append(vals)
+            while rows and not rows[-1]:
+                rows.pop(); total -= 1
+            hidden = (tb.get(q(TB, "display")) == "false")
+            out.append((tb.get(q(TB, "name")) or f"Sheet{len(out) + 1}", rows, max(total, len(rows)), hidden))
+        return out
+
+
+def slide_html(n, title, body, notes, hidden):
+    h = f"<h2>Slide {n}{' · ' + title if title else ''}{' (hidden)' if hidden else ''}</h2>"
+    note = f"<blockquote><p><strong>Notes:</strong></p>{''.join(notes)}</blockquote>" if notes else ""
+    return f'<section class="slide">{h}{"".join(body)}{note}</section><hr>'
+
+
+# ---------------------------------------------------------------- PowerPoint (.pptx)
+
+class Pptx:
+    def __init__(self, pkg):
+        self.p = pkg
+
+    def paras(self, body, out, as_list):
+        lists = Lists(out)
+        for para in body.findall(q(A, "p")):
+            parts = []
+            for k in para:
+                if k.tag in (q(A, "r"), q(A, "fld")):
+                    rpr = k.find(q(A, "rPr"))
+                    t = k.find(q(A, "t"))
+                    parts.append(fmt(esc(t.text or "") if t is not None else "",
+                                     b=rpr is not None and rpr.get("b") == "1", i=rpr is not None and rpr.get("i") == "1",
+                                     u=rpr is not None and rpr.get("u") not in (None, "none")))
+                elif k.tag == q(A, "br"):
+                    parts.append("<br>")
+            text = tidy("".join(parts))
+            if not text:
+                continue
+            ppr = para.find(q(A, "pPr"))
+            lvl = int(ppr.get("lvl") or 0) if ppr is not None else 0
+            nobullet = ppr is not None and ppr.find(q(A, "buNone")) is not None
+            if (as_list and not nobullet) or lvl:
+                numbered = ppr is not None and ppr.find(q(A, "buAutoNum")) is not None
+                lists.item(lvl, "ol" if numbered else "ul", text)
+            else:
+                lists.close()
+                out.append(f"<p>{text}</p>")
+        lists.close()
+
+    def shapes(self, tree, rel, out, title):
+        for sh in tree:
+            t = sh.tag
+            if t == q(P, "grpSp"):
+                self.shapes(sh, rel, out, title)
+            elif t == q(P, "sp"):
+                ph = sh.find(f"{q(P, 'nvSpPr')}/{q(P, 'nvPr')}/{q(P, 'ph')}")
+                kind = ph.get("type", "body") if ph is not None else None
+                body = sh.find(q(P, "txBody"))
+                if body is None or kind in ("sldNum", "dt", "ftr", "hdr"):
+                    continue
+                if kind in ("title", "ctrTitle") and not title:
+                    title.append(" ".join(t.text or "" for t in body.iter(q(A, "t"))).strip())
+                    continue
+                self.paras(body, out, kind in ("body", "obj") and (ph is None or ph.get("type") != "subTitle"))
+            elif t == q(P, "pic"):
+                blip = next(sh.iter(q(A, "blip")), None)
+                pr = next(sh.iter(q(P, "cNvPr")), None)
+                if blip is not None:
+                    alt = (pr.get("descr") or pr.get("name")) if pr is not None else ""
+                    out.append("<p>" + self.p.img(rel.get(blip.get(q(R, "embed")), ("", ""))[0], alt) + "</p>")
+            elif t == q(P, "graphicFrame"):
+                tbl = next(sh.iter(q(A, "tbl")), None)
+                if tbl is not None:
+                    out.append("<table>")
+                    for n, tr in enumerate(tbl.findall(q(A, "tr"))):
+                        tag = "th" if n == 0 else "td"
+                        cells = []
+                        for tc in tr.findall(q(A, "tc")):
+                            if tc.get("hMerge") == "1" or tc.get("vMerge") == "1":
+                                cells.append(f"<{tag}></{tag}>"); continue
+                            inner = []
+                            if tc.find(q(A, "txBody")) is not None:
+                                self.paras(tc.find(q(A, "txBody")), inner, False)
+                            cells.append(f"<{tag}>{''.join(inner)}</{tag}>")
+                        out.append("<tr>" + "".join(cells) + "</tr>")
+                    out.append("</table>")
+                elif any(x.tag.endswith("}chart") for x in sh.iter()):
+                    out.append("<p><em>[chart]</em></p>")
+                elif any(x.tag.endswith("}relIds") for x in sh.iter()):
+                    out.append("<p><em>[SmartArt diagram]</em></p>")
+
+    def html(self):
+        pres = "ppt/presentation.xml"
+        prel = self.p.rels(pres)
+        root = self.p.xml(pres)
+        lst = root.find(q(P, "sldIdLst"))
+        out = []
+        for n, sid in enumerate(lst if lst is not None else (), 1):
+            part = prel.get(sid.get(q(R, "id")), ("", ""))[0]
+            sld = self.p.xml(part)
+            if sld is None:
+                continue
+            rel = self.p.rels(part)
+            body, title = [], []
+            tree = sld.find(f"{q(P, 'cSld')}/{q(P, 'spTree')}")
+            if tree is not None:
+                self.shapes(tree, rel, body, title)
+            notes = []
+            npart = next((tgt for tgt, ty in rel.values() if ty == "notesSlide"), None)
+            nroot = self.p.xml(npart) if npart else None
+            if nroot is not None:
+                for sh in nroot.iter(q(P, "sp")):
+                    ph = sh.find(f"{q(P, 'nvSpPr')}/{q(P, 'nvPr')}/{q(P, 'ph')}")
+                    if ph is not None and ph.get("type") == "body" and sh.find(q(P, "txBody")) is not None:
+                        self.paras(sh.find(q(P, "txBody")), notes, False)
+            out.append(slide_html(n, title[0] if title else "", body, notes, sld.get("show") == "0"))
+        return "\n".join(out)
+
+
+# ---------------------------------------------------------------- Excel (.xlsx)
+
+DATE_IDS = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59))
+
+
+def col_index(ref):
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n - 1
+
+
+def col_name(i):
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def number(v, code, date1904):
+    try:
+        x = float(v)
+    except ValueError:
+        return v
+    if code is not None:
+        if code == "date" or is_date_code(code):
+            base = datetime.datetime(1904, 1, 1) if date1904 else datetime.datetime(1899, 12, 30)
+            try:
+                d = base + datetime.timedelta(days=x)
+            except OverflowError:
+                return v
+            has_t = code == "date" or bool(re.search(r"[hHsS]", strip_code(code)))
+            if x < 1 and has_t:
+                return d.strftime("%H:%M:%S")
+            return d.strftime("%Y-%m-%d %H:%M" if has_t and d.time() != datetime.time() else "%Y-%m-%d")
+        if "%" in strip_code(code):
+            dec = len(re.search(r"0(?:\.(0+))?%", code).group(1) or "") if re.search(r"0(?:\.(0+))?%", code) else 0
+            return f"{x * 100:.{dec}f}%"
+        m = re.search(r"0\.(0+)", code)
+        if m and "E" not in code.upper():
+            s = f"{x:,.{len(m.group(1))}f}" if "," in code else f"{x:.{len(m.group(1))}f}"
+            return s
+    if x == int(x) and abs(x) < 1e15:
+        return str(int(x))
+    return f"{x:.10g}"
+
+
+def strip_code(code):
+    return re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", code)
+
+
+def is_date_code(code):
+    c = strip_code(code.split(";")[0])
+    return bool(re.search(r"[dDyY]", c) or (re.search(r"[hH]", c) and re.search(r"[mMsS]", c)))
+
+
+class Xlsx:
+    def __init__(self, pkg):
+        self.p = pkg
+        sst = pkg.xml("xl/sharedStrings.xml")  # rich text runs joined; phonetic hints (rPh) left out
+        self.shared = ["".join(t.text or "" for t in self._texts(si)) for si in sst.findall(q(S, "si"))] if sst is not None else []
+        self.codes = []  # cell style index -> number format code (None = General)
+        st = pkg.xml("xl/styles.xml")
+        if st is not None:
+            custom = {nf.get("numFmtId"): nf.get("formatCode") for nf in st.iter(q(S, "numFmt"))}
+            xfs = st.find(q(S, "cellXfs"))
+            for xf in xfs if xfs is not None else ():
+                fid = xf.get("numFmtId") or "0"
+                if fid in custom:
+                    self.codes.append(custom[fid])
+                elif fid.isdigit() and int(fid) in DATE_IDS:
+                    self.codes.append("date")
+                elif fid in ("9", "10"):
+                    self.codes.append("0%" if fid == "9" else "0.00%")
+                elif fid in ("2", "4"):
+                    self.codes.append("0.00" if fid == "2" else "#,##0.00")
+                else:
+                    self.codes.append(None)
+        wb = pkg.xml("xl/workbook.xml")
+        pr = wb.find(q(S, "workbookPr"))
+        self.date1904 = pr is not None and pr.get("date1904") in ("1", "true")
+        self.rel = pkg.rels("xl/workbook.xml")
+        self.sheet_list = [(s.get("name"), self.rel.get(s.get(q(R, "id")), ("", ""))[0], s.get("state") in ("hidden", "veryHidden"))
+                           for s in wb.iter(q(S, "sheet"))]
+
+    @staticmethod
+    def _texts(si):
+        for k in si:
+            if k.tag == q(S, "t"):
+                yield k
+            elif k.tag == q(S, "r"):
+                yield from k.iter(q(S, "t"))
+
+    def sheets(self, max_rows):
+        out = []
+        for name, part, hidden in self.sheet_list:
+            if part not in self.p.names:
+                continue
+            rows, total = [], 0
+            with self.p.z.open(part) as f:
+                for ev, el in ET.iterparse(f):
+                    if el.tag != q(S, "row"):
+                        continue
+                    total = int(el.get("r") or total + 1)
+                    if total <= max_rows:
+                        while len(rows) < total - 1:
+                            rows.append([])
+                        vals = []
+                        for c in el.findall(q(S, "c")):
+                            i = col_index(c.get("r") or "") if c.get("r") else len(vals)
+                            if i < 0 or i > 2000:
+                                continue
+                            while len(vals) < i:
+                                vals.append("")
+                            vals.append(self.value(c))
+                        while vals and not vals[-1]:
+                            vals.pop()
+                        rows.append(vals)
+                    el.clear()
+            while rows and not rows[-1]:
+                rows.pop()
+            out.append((name, rows, max(total, len(rows)), hidden))
+        return out
+
+    def value(self, c):
+        t = c.get("t") or "n"
+        v = c.find(q(S, "v"))
+        v = v.text if v is not None else None
+        if t == "inlineStr":
+            is_ = c.find(q(S, "is"))
+            return "".join(x.text or "" for x in self._texts(is_)) if is_ is not None else ""
+        if v is None:
+            return ""
+        if t == "s":
+            try:
+                return self.shared[int(v)]
+            except (ValueError, IndexError):
+                return v
+        if t == "b":
+            return "TRUE" if v == "1" else "FALSE"
+        if t in ("str", "e"):
+            return v
+        if t == "d":
+            return v.replace("T", " ")
+        s = int(c.get("s") or 0)
+        return number(v, self.codes[s] if s < len(self.codes) else None, self.date1904)
+
+
+def sheets_html(sheets):
+    out = []
+    for name, rows, total, hidden in sheets:
+        out.append(f"<h2>{esc(name)}{' (hidden)' if hidden else ''}</h2>")
+        if not rows:
+            out.append("<p><em>(empty)</em></p>"); continue
+        width = max(len(r) for r in rows)
+        out.append('<div class="grid"><table class="sheet"><tr><th></th>' +
+                   "".join(f"<th>{col_name(i)}</th>" for i in range(width)) + "</tr>")
+        for n, r in enumerate(rows, 1):
+            cells = "".join(f'<td{" class=n" if re.fullmatch(r"-?[\d,]+(\.\d+)?%?", x or "") else ""}>{esc(x)}</td>'
+                            for x in r + [""] * (width - len(r)))
+            out.append(f"<tr><th>{n}</th>{cells}</tr>")
+        out.append("</table></div>")
+        if total > len(rows):
+            out.append(f"<p><em>first {len(rows):,} of {total:,} rows</em></p>")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- PDF
+
+def pdf_pages(path, limit=500):
+    """(page count, generator of each page's text), so a viewer can show page 1 while the rest is read."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise RuntimeError("pypdf isn't installed (python3 -m pip install --target ~/.local/lib/ftree-py pypdf, or re-run install.sh)")
+    import logging
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    r = PdfReader(path)
+    if r.is_encrypted and not r.decrypt(""):
+        raise RuntimeError("password protected")
+
+    def pages():
+        for i, pg in enumerate(r.pages):
+            if i >= limit:
+                break
+            try:  # layout mode keeps columns and tables where they are on the page
+                text = pg.extract_text(extraction_mode="layout") or ""
+            except Exception:
+                text = pg.extract_text() or ""
+            lines = [ln.rstrip() for ln in text.split("\n")]
+            indent = min((len(ln) - len(ln.lstrip()) for ln in lines if ln.strip()), default=0)
+            yield re.sub(r"\n{3,}", "\n\n", "\n".join(ln[indent:] for ln in lines)).strip("\n")
+    return len(r.pages), pages()
+
+
+# ---------------------------------------------------------------- entry points
+
+def kind(path):
+    e = ext(path)
+    return ("word" if e in WORD or e == "odt" else "sheet" if e in SHEET else "slides" if e in SLIDES
+            else "pdf" if e == "pdf" else None)
+
+
+def title_of(pkg, path):
+    for part, ns in (("docProps/core.xml", "http://purl.org/dc/elements/1.1/"), ("meta.xml", "http://purl.org/dc/elements/1.1/")):
+        root = pkg.xml(part)
+        t = next(root.iter(q(ns, "title")), None) if root is not None else None
+        if t is not None and (t.text or "").strip():
+            return t.text.strip()
+    return os.path.basename(path)
+
+
+def body_html(path, embed=False, max_rows=20_000):
+    """(title, HTML body) of an office file."""
+    e, pkg = ext(path), Pkg(path, embed)
+    if e in WORD:
+        body = Docx(pkg).html()
+    elif e == "odt":
+        body = Odf(pkg).text_html()
+    elif e == "odp":
+        body = Odf(pkg).slides_html()
+    elif e in SLIDES:
+        body = Pptx(pkg).html()
+    elif e == "ods":
+        body = sheets_html(Odf(pkg).sheets(max_rows))
+    elif e in SHEET:
+        body = sheets_html(Xlsx(pkg).sheets(max_rows))
+    else:
+        raise ValueError(f"not an office file: {path}")
+    return title_of(pkg, path), body
+
+
+def sheets(path, max_rows):
+    pkg = Pkg(path, False)
+    return Odf(pkg).sheets(max_rows) if ext(path) == "ods" else Xlsx(pkg).sheets(max_rows)
+
+
+PAGE_CSS = """
+:root{color-scheme:light dark;--bg:#f3f3f3;--paper:#fff;--ink:#1f1f1f;--dim:#666;--line:#d0d0d0;--head:#f0f0f0;--link:#0b62c4}
+@media (prefers-color-scheme:dark){:root{--bg:#1e1e1e;--paper:#252526;--ink:#d4d4d4;--dim:#999;--line:#3c3c3c;--head:#2d2d30;--link:#4fa3f7}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,"Segoe UI",Roboto,Calibri,sans-serif}
+main{max-width:900px;margin:24px auto;padding:40px 56px;background:var(--paper);box-shadow:0 1px 4px rgba(0,0,0,.15);border-radius:4px}
+main.wide{max-width:none;margin:0;padding:16px 20px;border-radius:0;box-shadow:none}
+h1,h2,h3,h4{line-height:1.25;margin:1.3em 0 .5em}h1{font-size:1.8em}h2{font-size:1.4em}h3{font-size:1.15em}
+a{color:var(--link)}img{max-width:100%;height:auto}img:not([src]){display:none}
+table{border-collapse:collapse;margin:12px 0;max-width:100%}td,th{border:1px solid var(--line);padding:4px 8px;vertical-align:top;text-align:left}
+th{background:var(--head)}td p,th p{margin:0}
+.grid{overflow:auto;max-height:80vh;border:1px solid var(--line)}
+table.sheet{margin:0;font:13px/1.35 Calibri,"Segoe UI",sans-serif;white-space:nowrap}
+table.sheet th{position:sticky;top:0;color:var(--dim);font-weight:normal;text-align:center;z-index:1}
+table.sheet tr th:first-child{position:sticky;left:0;z-index:2}td.n{text-align:right}
+section.slide{border:1px solid var(--line);border-radius:6px;padding:8px 28px 16px;margin:20px 0}
+section.slide+hr{display:none}blockquote{border-left:3px solid var(--line);margin:12px 0;padding:2px 14px;color:var(--dim)}
+"""
+
+
+def page(path):
+    """b in ftree: the document as a standalone HTML page (pictures inline) in the cache; returns its path."""
+    st = os.stat(path)
+    key = hashlib.sha1(f"{os.path.realpath(path)}\0{st.st_mtime_ns}\0{st.st_size}".encode()).hexdigest()[:16]
+    d = os.path.join(CACHE, key)
+    out = os.path.join(d, os.path.basename(path) + ".html")
+    if os.path.exists(out):
+        return out
+    title, body = body_html(path, embed=True)
+    wide = ' class="wide"' if kind(path) == "sheet" else ""
+    doc = (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+           f"<title>{esc(title)}</title><style>{PAGE_CSS}</style></head><body><main{wide}>\n{body}\n</main></body></html>")
+    os.makedirs(d, exist_ok=True)
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(doc)
+    os.replace(tmp, out)
+    prune()
+    return out
+
+
+def prune(keep_mb=300):
+    """Keep the page cache small: drop the oldest conversions beyond keep_mb."""
+    try:
+        entries = []
+        for k in os.listdir(CACHE):
+            d = os.path.join(CACHE, k)
+            size = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
+            entries.append((os.path.getmtime(d), size, d))
+        entries.sort(reverse=True)
+        total = 0
+        for _, size, d in entries:
+            total += size
+            if total > keep_mb * 1_000_000:
+                for f in os.listdir(d):
+                    os.remove(os.path.join(d, f))
+                os.rmdir(d)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__); sys.exit()
+    try:
+        if "--page" in args:
+            args.remove("--page")
+            print(page(args[0]))
+        else:
+            print(body_html(args[0])[1])
+    except BrokenPipeError:
+        pass
+    except Exception as e:
+        print(f"ftree-docs: couldn't read {args[0]}: {e}", file=sys.stderr)
+        sys.exit(1)

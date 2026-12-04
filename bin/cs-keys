@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""cs-keys — keyboard cheat sheet for the cs workspace (Alt+/ in tmux, ? in ftree).
+
+Draws ~/.config/cs/keys.txt in columns; Esc or q closes, j/k/arrows/wheel scroll when it doesn't fit.
+"""
+import os, re, select, shutil, signal, sys, termios, tty
+
+KEYS_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "cs", "keys.txt")
+COLW = 46  # one column: key + description
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
+import vibe  # the person's theme; the tmux bind passes the session name, ftree passes FTREE_USER
+
+_t = vibe.my_theme(sys.argv[1] if len(sys.argv) > 1 else None)
+TITLE, KEY, DESC, DIM, RESET = vibe.fgc(_t["violet"]) + "\033[1m", vibe.fgc(_t["pink"]), vibe.fgc(_t["fg"]), vibe.fgc(_t["dim"]), "\033[0m"
+
+
+def load():
+    sections = []
+    try:
+        lines = open(KEYS_FILE, encoding="utf-8").read().splitlines()
+    except OSError as e:
+        return [(f"can't read {KEYS_FILE}", [(str(e.strerror), "")])]
+    for line in lines:
+        if not line.strip() or line.startswith("# "):
+            continue
+        if line.startswith("## "):
+            sections.append((line[3:].strip(), []))
+            continue
+        key, desc = (re.split(r"\t|\s{2,}", line.strip(), maxsplit=1) + [""])[:2]
+        if not sections:
+            sections.append(("Keys", []))
+        sections[-1][1].append((key, desc))
+    return sections
+
+
+def fit(s, w):
+    return s if len(s) <= w else s[:max(w - 1, 0)] + "…"
+
+
+def layout(sections, width):
+    """Pack whole sections into as many columns as fit; returns screen lines (already coloured)."""
+    ncols = max(1, (width - 2) // (COLW + 3))
+    colw = min(COLW, width - 4) if ncols == 1 else COLW
+    cols, heights = [[] for _ in range(ncols)], [0] * ncols
+    total = sum(len(items) + 2 for _, items in sections)
+    target, c = total / ncols, 0
+    for title, items in sections:  # keep the file's order, move on once a column is full enough
+        if c < ncols - 1 and heights[c] and heights[c] + (len(items) + 2) / 2 > target:
+            c += 1
+        keyw = min(max([len(k) for k, _ in items] + [1]), colw // 2)
+        block = [f"{TITLE}{fit(title, colw)}{RESET}" + " " * (colw - len(fit(title, colw)))]
+        for k, d in items:
+            k, d = fit(k, keyw), fit(d, colw - keyw - 2)
+            block.append(f"{KEY}{k.ljust(keyw)}{RESET}  {DESC}{d.ljust(colw - keyw - 2)}{RESET}")
+        block.append(" " * colw)
+        cols[c] += block
+        heights[c] += len(block)
+    rows = max(heights)
+    blank = " " * colw
+    return [" " + "   ".join(col[i] if i < len(col) else blank for col in cols) for i in range(rows)]
+
+
+def main():
+    if not sys.stdin.isatty():
+        sys.exit("cs-keys: needs a terminal")
+    sections, fd, out = load(), sys.stdin.fileno(), sys.stdout
+    old = termios.tcgetattr(fd)
+    state = {"top": 0}
+
+    def draw(*_):
+        w, h = shutil.get_terminal_size()
+        lines = layout(sections, w)
+        view = max(h - 2, 1)
+        state["top"] = max(0, min(state["top"], len(lines) - view))
+        more = len(lines) > view
+        foot = "Esc / q  close" + ("   ·   j k  ↑ ↓  wheel  scroll" if more else "")
+        out.write("\033[H\033[2J\n")
+        out.write("\n".join(lines[state["top"]:state["top"] + view]))
+        out.write(f"\033[{h};1H{DIM}{fit(' ' + foot, w - 1)}{RESET}")
+        out.flush()
+
+    try:
+        tty.setcbreak(fd)
+        out.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
+        signal.signal(signal.SIGWINCH, draw)
+        draw()
+        buf = b""
+        while True:
+            try:
+                buf += os.read(fd, 64)
+            except InterruptedError:
+                continue
+            # a lone Esc = close; Esc followed quickly by more bytes = an arrow / mouse sequence
+            while buf == b"\x1b" and select.select([fd], [], [], 0.05)[0]:
+                buf += os.read(fd, 64)
+            if buf in (b"\x1b", b"q", b"Q"):
+                return
+            step = 0
+            for m in re.finditer(rb"\x1b\[<(\d+);\d+;\d+[Mm]|\x1b\[([AB56])~?|([jk])", buf):
+                if m.group(1):
+                    step += {b"64": -3, b"65": 3}.get(m.group(1), 0)
+                else:
+                    step += {b"A": -1, b"k": -1, b"B": 1, b"j": 1, b"5": -10, b"6": 10}[m.group(2) or m.group(3)]
+            buf = b""
+            if step:
+                state["top"] += step
+                draw()
+    finally:
+        out.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
+        out.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    main()

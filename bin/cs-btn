@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# cs-btn — what the clickable buttons in the top tmux bar do (bound to MouseDown1Status in ~/.tmux.conf).
+#
+#   cs-btn newtab PANE            "+" after the tabs: new tab (ftree | claude) in PANE's folder, at the end
+#   cs-btn addclaude PANE         "+ claude" (noob mode): new Claude column on the far right of PANE's tab,
+#                                 Claude panes get equal widths, the tree keeps its width
+#   cs-btn closeclaude PANE CLIENT  "✕ claude" (noob mode): close PANE (asks y/n); if PANE is the tree,
+#                                 the rightmost Claude pane instead; never the tree
+#   cs-btn even WINDOW [TREE_W]   equal widths for the non-tree panes (only when they sit in one row)
+#
+# The "✕" on the current tab is plain tmux (confirm-before kill-window), see ~/.tmux.conf.
+# KEEP ~/.config/cs/keys.txt (Alt+/ cheat sheet) IN SYNC when buttons change.
+set -uo pipefail
+
+msg() { tmux display-message -d 3000 "$*" 2>/dev/null || true; }
+
+is_tree() { [[ "$1" == *ftree* ]]; }
+
+# Equal widths for every pane except the tree, when all panes are side by side (one row).
+# KEEP_TREE = width to put the tree back to (a full-height split takes space from every pane, the tree too).
+even() {
+  local win=$1 keep=${2:-} lines W tree_w=0 n_other=0 rows
+  lines=$(tmux list-panes -t "$win" -F '#{pane_left} #{pane_top} #{pane_width} #{pane_id} #{pane_start_command}') || return
+  W=$(tmux display -p -t "$win" '#{window_width}')
+  rows=$(awk '{print $2}' <<<"$lines" | sort -u | wc -l)
+  if [[ $rows -ne 1 ]]; then  # stacked panes (Alt+s): only put the tree back, leave the rest alone
+    [[ -z "$keep" ]] || awk '$5 ~ /ftree/ {print $4}' <<<"$lines" | while read -r id; do tmux resize-pane -t "$id" -x "$keep"; done
+    return 0
+  fi
+  while read -r _ _ w _ cmd; do
+    if is_tree "$cmd"; then tree_w=$((tree_w + ${keep:-$w})); else n_other=$((n_other + 1)); fi
+  done <<<"$lines"
+  ((n_other > 0)) || return 0
+  local n_all=$(( $(wc -l <<<"$lines") ))
+  local each=$(( (W - tree_w - (n_all - 1)) / n_other ))
+  ((each >= 10)) || each=10
+  # left to right, all but the last pane (it takes what is left)
+  local i=0
+  sort -n <<<"$lines" | while read -r _ _ w id cmd; do
+    i=$((i + 1)); ((i < n_all)) || break
+    if is_tree "$cmd"; then tmux resize-pane -t "$id" -x "${keep:-$w}"; else tmux resize-pane -t "$id" -x "$each"; fi
+  done
+}
+
+cmd=${1:-}; pane=${2:-}
+case "$cmd" in
+  newtab)
+    sess=$(tmux display -p -t "$pane" '#{session_name}') || exit 1
+    dir=$(tmux display -p -t "$pane" '#{pane_current_path}')
+    [[ -d "$dir" ]] || dir=$HOME
+    name=$(basename "$dir"); base=$name; n=2  # same naming as `cs new`: name, name-2, name-3 ...
+    while tmux list-windows -t "=$sess" -F '#W' | grep -qxF -- "$name"; do name=$base-$((n++)); done
+    win=$(tmux new-window -d -P -F '#{window_id}' -t "=$sess:" -n "$name" -c "$dir" "ftree; exec \$SHELL") || exit 1
+    tmux split-window -t "$win" -h -l 62% -c "$dir" "claude; exec \$SHELL"
+    tmux select-window -t "$win"
+    ;;
+  addclaude)
+    win=$(tmux display -p -t "$pane" '#{window_id}') || exit 1
+    dir=$(tmux display -p -t "$pane" '#{pane_current_path}')
+    [[ -d "$dir" ]] || dir=$HOME
+    W=$(tmux display -p -t "$win" '#{window_width}')
+    tree_w=0; n_other=0; tree_one=
+    while read -r w cmd; do
+      if is_tree "$cmd"; then tree_w=$((tree_w + w)); else n_other=$((n_other + 1)); fi
+    done < <(tmux list-panes -t "$win" -F '#{pane_width} #{pane_start_command}')
+    tree_one=$(tmux list-panes -t "$win" -F '#{pane_width} #{pane_start_command}' | awk '/ftree/ {print $1; exit}')
+    size=$(( (W - tree_w) / (n_other + 1) ))
+    if ((size < 20)); then msg "no room for another Claude pane in this tab — try + for a new tab"; exit 0; fi
+    # -f -h = a new full-height column at the far right of the tab
+    tmux split-window -f -h -t "$win" -l "$size" -c "$dir" "claude; exec \$SHELL" || exit 1
+    even "$win" "$tree_one"
+    ;;
+  closeclaude)
+    client=${3:-}
+    win=$(tmux display -p -t "$pane" '#{window_id}') || exit 1
+    target=$pane
+    if is_tree "$(tmux display -p -t "$pane" '#{pane_start_command}')"; then
+      target=$(tmux list-panes -t "$win" -F '#{pane_left} #{pane_id} #{pane_start_command}' \
+               | sort -n | awk '$3 !~ /ftree/ {id=$2} END {print id}')
+    fi
+    if [[ -z "$target" ]]; then msg "no Claude pane in this tab (the tree stays)"; exit 0; fi
+    tmux select-pane -t "$target"
+    tmux confirm-before ${client:+-t "$client"} -p "close this Claude pane? (y/n)" \
+      "kill-pane -t $target ; run-shell -b '$HOME/.local/bin/cs-btn even $win'"
+    ;;
+  even)
+    even "$pane"
+    ;;
+  *)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac

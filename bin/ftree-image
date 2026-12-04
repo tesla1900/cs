@@ -1,0 +1,393 @@
+#!/usr/bin/python3
+"""ftree-image — image preview in ftree's popup.
+
+  ftree-image FILE
+
+kitty / ghostty (also inside tmux): the real picture at full sharpness, through kitty's graphics protocol
+with Unicode placeholders (the picture is tied to text cells, so tmux keeps it in place). The data goes
+through ftree's own pane (FTREE_PANE_TTY), because tmux drops passthrough coming from a popup.
+Any other terminal: coloured half blocks (▀, 2 pixels per character cell).
+Keys: t sharp / blocks · z fit to window / actual size · b browser tab · D download · q / Esc closes.
+ffmpeg decodes it: png, jpg, gif (first frame), webp, bmp, tiff, ico, avif, svg (librsvg).
+"""
+import base64, hashlib, json, os, random, select, shutil, signal, subprocess, sys, termios, time, tty
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+EXT = {"png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff", "ico", "avif", "svg", "apng", "tga", "pnm", "ppm", "pgm"}
+# kitty's row / column diacritics (rowcolumn-diacritics.txt): the Nth one marks row or column N of a placeholder
+DIACRITICS = [c for part in (
+    "305 30D-30E 310 312 33D-33F 346 34A-34C 350-352 357 35B 363-36F 483-487 592-595 597-599 59C-5A1 5A8-5A9 5AB-5AC "
+    "5AF 5C4 610-617 657-65B 65D-65E 6D6-6DC 6DF-6E2 6E4 6E7-6E8 6EB-6EC 730 732-733 735-736 73A 73D 73F-741 743 745 "
+    "747 749-74A 7EB-7F1 7F3 816-819 81B-823 825-827 829-82D 951 953-954 F82-F83 F86-F87 135D-135F 17DD 193A 1A17 "
+    "1A75-1A7C 1B6B 1B6D-1B73 1CD0-1CD2 1CDA-1CDB 1CE0 1DC0-1DC1 1DC3-1DC9 1DCB-1DCC 1DD1-1DE6 1DFE 20D0-20D1 "
+    "20D4-20D7 20DB-20DC 20E1 20E7 20E9 20F0 2CEF-2CF1 2DE0-2DFF A66F A67C-A67D A6F0-A6F1 A8E0-A8F1 AAB0 AAB2-AAB3 "
+    "AAB7-AAB8 AABE-AABF AAC1 FE20-FE26 10A0F 10A38 1D185-1D189 1D1AA-1D1AD 1D242-1D244").split()
+    for c in (lambda a, b: map(chr, range(int(a, 16), int(b, 16) + 1)))(*(part.split("-") * 2)[:2])]
+PLACEHOLDER = "\U0010EEEE"
+DIM, BOLD, OFF = "\033[38;5;245m", "\033[1m", "\033[0m"
+ORANGE, SHINE = "\033[38;2;215;119;87m", "\033[38;2;245;178;150m"  # Claude's spinner colours
+CACHE = os.path.expanduser("~/.cache/ftree/img")
+
+
+def tmux(*fmt):
+    if not os.environ.get("TMUX"):
+        return ""
+    r = subprocess.run(["tmux", "display", "-p", *fmt], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height,codec_name:format=format_name", "-of", "json", path],
+                       capture_output=True, text=True)
+    try:
+        info = json.loads(r.stdout)
+        st = info["streams"][0]
+        return int(st["width"]), int(st["height"]), st.get("codec_name") or info.get("format", {}).get("format_name", "")
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError((r.stderr.strip().splitlines() or ["ffmpeg can't read this image"])[-1])
+
+
+def decode(path, w, h, fmt):
+    """First frame scaled to w×h: raw RGBA bytes, or a PNG for kitty."""
+    out = ["-f", "rawvideo", "-pix_fmt", "rgba"] if fmt == "rgba" else ["-c:v", "png", "-pix_fmt", "rgba", "-f", "image2pipe"]
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1",
+                        "-vf", f"scale={w}:{h}:flags=area", *out, "-"], capture_output=True)
+    if r.returncode or not r.stdout:
+        raise RuntimeError((r.stderr.decode(errors="replace").strip().splitlines() or ["ffmpeg failed"])[-1])
+    return r.stdout
+
+
+def cell_px():
+    """Pixel size of one character cell: tmux knows the client's, else the tty's own ioctl."""
+    v = tmux("#{client_cell_width} #{client_cell_height}").split()
+    if len(v) == 2 and all(x.isdigit() and int(x) > 0 for x in v):
+        return int(v[0]), int(v[1])
+    try:
+        import fcntl, struct
+        rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        if xp and yp:
+            return xp // cols, yp // rows
+    except OSError:
+        pass
+    return 10, 20
+
+
+def kitty_ok():
+    mode = os.environ.get("FTREE_IMAGE", "")
+    if mode in ("blocks", "kitty"):
+        return mode == "kitty"
+    if os.environ.get("TMUX"):
+        return tmux("#{client_termtype}").lower().startswith(("kitty", "ghostty"))
+    return os.environ.get("TERM") in ("xterm-kitty", "xterm-ghostty") or "KITTY_WINDOW_ID" in os.environ
+
+
+class Spinner:
+    """Claude-style "✻ Developing…" line: the glyph breathes, a highlight sweeps across the word."""
+    GLYPHS = "·✢✳✶✻✽✽✻✶✳✢·"
+    VERBS = ["Developing", "Unpacking pixels", "Squinting", "Focusing", "Framing", "Beaming it over"]
+
+    def __init__(self, verb=None, row=1):
+        self.verb, self.row, self.n, self.t0 = verb or random.choice(self.VERBS), row, 0, time.time()
+
+    def frame(self, detail=None):
+        W = shutil.get_terminal_size().columns
+        g = self.GLYPHS[self.n % len(self.GLYPHS)]
+        word = self.verb + "…"
+        hot = self.n % (len(word) + 8) - 4  # the shimmer: 3 brighter letters moving left to right
+        txt = "".join((SHINE if abs(i - hot) <= 1 else ORANGE) + c for i, c in enumerate(word))
+        extra = detail or f"{time.time() - self.t0:.1f}s"
+        plain = len(word) + len(extra) + 5
+        sys.stdout.write(f"\033[{self.row};1H\033[2K\033[{max(1, (W - plain) // 2 + 1)}G"
+                         f"{ORANGE}{g}{OFF} {txt}{OFF}{DIM} ({extra}){OFF}")
+        sys.stdout.flush()
+        self.n += 1
+
+    @classmethod
+    def wait(cls, job, row, col=None, verb=None):
+        """Animate on that row until the future is done (only when it takes long enough to notice)."""
+        if job.done():
+            return
+        sp = cls(verb, row)
+        try:
+            job.result(timeout=0.08)
+            return
+        except FutureTimeout:
+            pass
+        while True:
+            sp.frame()
+            try:
+                job.result(timeout=0.1)
+                break
+            except FutureTimeout:
+                continue
+            except Exception:
+                break
+        sys.stdout.write(f"\033[{row};1H\033[2K")
+        sys.stdout.flush()
+
+
+def prune_cache(keep_mb=200):
+    try:
+        files = sorted((os.path.getmtime(p), os.path.getsize(p), p) for p in
+                       (os.path.join(CACHE, f) for f in os.listdir(CACHE)))
+        total = sum(f[1] for f in files)
+        for _, size, p in files:
+            if total <= keep_mb * 1_000_000:
+                break
+            os.remove(p); total -= size
+    except OSError:
+        pass
+
+
+class Viewer:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.iw, self.ih, self.codec = probe(path)
+        self.sharp = kitty_ok()
+        self.fit = False  # sharp: actual size unless bigger than the window; z = always fill the window
+        self.img_id = 0
+        self.tty_fd = None
+        if self.sharp and os.environ.get("TMUX"):
+            t = os.environ.get("FTREE_PANE_TTY") or ""
+            try:
+                self.tty_fd = os.open(t, os.O_WRONLY | os.O_NOCTTY) if t else None
+            except OSError:
+                self.tty_fd = None
+            if self.tty_fd is None:
+                self.sharp = False  # no pane to send through: blocks it is
+        self.msg = ""
+
+    # ---- kitty graphics
+    def send(self, seq):
+        if os.environ.get("TMUX"):  # tmux passthrough, ESCs doubled
+            seq = b"\033Ptmux;" + seq.replace(b"\033", b"\033\033") + b"\033\\"
+            fd = self.tty_fd
+        else:
+            fd = sys.stdout.fileno()
+        view = memoryview(seq)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+
+    def kitty_free(self):
+        if self.img_id:
+            self.send(f"\033_Ga=d,d=I,i={self.img_id},q=2\033\\".encode())
+            self.img_id = 0
+
+    def transmit(self, png, cols, rows, progress=None):
+        """Send a PNG under self.img_id; a second send with the same id swaps the picture in place.
+        progress(sent, total) is called between chunks: what it prints reaches the screen right behind
+        that chunk, so it shows what really arrived, not what was queued."""
+        data = base64.b64encode(png)
+        step = 4096
+        for i in range(0, len(data), step):
+            more = int(i + step < len(data))
+            ctrl = (f"a=T,f=100,t=d,U=1,i={self.img_id},c={cols},r={rows},q=2,m={more}" if i == 0 else f"m={more},q=2")
+            self.send(b"\033_G" + ctrl.encode() + b";" + data[i:i + step] + b"\033\\")
+            if progress and more and (i // step) % 6 == 5:
+                progress(min(len(png), (i + step) * 3 // 4), len(png))
+
+    def placeholders(self, cols, rows):
+        """Cells kitty fills with picture self.img_id. Only a row's first cell carries the row / column marks:
+        kitty infers the rest from the cell to the left, which halves what goes over ssh."""
+        rgb = f"\033[38;2;{self.img_id >> 16 & 255};{self.img_id >> 8 & 255};{self.img_id & 255}m"
+        return [rgb + PLACEHOLDER + DIACRITICS[r] + DIACRITICS[0] + PLACEHOLDER * (cols - 1) + OFF for r in range(rows)]
+
+    def new_id(self):
+        self.img_id = random.randint(1 << 16, (1 << 24) - 1) | 1
+        return self.img_id
+
+    def png(self, w, h):
+        """The picture as a w×h PNG: the file itself when it already is one at that size, else ffmpeg
+        (cached in ~/.cache/ftree/img, so opening it again skips the work)."""
+        if self.codec == "png" and (w, h) == (self.iw, self.ih) and os.path.getsize(self.path) < 8_000_000:
+            with open(self.path, "rb") as f:
+                return f.read()
+        st = os.stat(self.path)
+        key = hashlib.sha1(f"{os.path.realpath(self.path)}\0{st.st_mtime_ns}\0{st.st_size}\0{w}x{h}".encode()).hexdigest()
+        cached = os.path.join(CACHE, key[:20] + ".png")
+        try:
+            with open(cached, "rb") as f:
+                return f.read()
+        except OSError:
+            pass
+        data = decode(self.path, w, h, "png")
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            with open(cached + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(cached + ".tmp", cached)
+            prune_cache()
+        except OSError:
+            pass
+        return data
+
+    def sharp_draw(self, cols, rows, pw, ph, top, left, footer):
+        """Quarter-size preview first (arrives in a fraction of a second over a slow ssh link), then the
+        full picture under a NEW id: once it's sent the cells are repainted for it and the preview deleted
+        (re-sending under the same id isn't reliable: kitty drops the old placements first)."""
+        pool = ThreadPoolExecutor(2)
+        full = pool.submit(self.png, pw, ph)
+        pre = pool.submit(self.png, max(1, pw // 4), max(1, ph // 4)) if pw * ph > 640 * 400 else None
+        center = (top + rows // 2 + 1, None)
+        Spinner.wait(pre or full, *center)
+        self.kitty_free()
+        if pre:
+            self.new_id()
+            self.transmit(pre.result(), cols, rows)
+            self.paint(self.placeholders(cols, rows), top, left)
+            preview_id = self.img_id
+            if not full.done():
+                Spinner.wait(full, footer, 1, verb="Sharpening")
+            spin = Spinner("Sharpening", footer)
+            self.new_id()
+            self.transmit(full.result(), cols, rows, progress=lambda a, t: spin.frame(f"{a // 1024} of {t // 1024} KB"))
+            self.paint(self.placeholders(cols, rows), top, left)
+            self.send(f"\033_Ga=d,d=I,i={preview_id},q=2\033\\".encode())
+        else:
+            spin = Spinner("Developing", center[0])
+            self.new_id()
+            self.transmit(full.result(), cols, rows, progress=lambda a, t: spin.frame(f"{a // 1024} of {t // 1024} KB"))
+            sys.stdout.write(f"\033[{center[0]};1H\033[2K")
+            self.paint(self.placeholders(cols, rows), top, left)
+        pool.shutdown(wait=False)
+
+    # ---- half blocks
+    def blocks(self, cols, rows):
+        job = ThreadPoolExecutor(1).submit(decode, self.path, cols, rows * 2, "rgba")
+        Spinner.wait(job, 2 + rows // 2)
+        px = job.result()
+        lines = []
+        for r in range(rows):
+            out, last = [], None
+            for c in range(cols):
+                cell = []
+                for y in (2 * r, 2 * r + 1):
+                    i = (y * cols + c) * 4
+                    R, G, B, A = px[i:i + 4] if i + 4 <= len(px) else (0, 0, 0, 0)
+                    bg = 46 if (c // 2 + y // 4) % 2 else 34  # dark checkerboard behind transparency
+                    cell.append(tuple((v * A + bg * (255 - A)) // 255 for v in (R, G, B)))
+                if cell != last:
+                    (t, b) = cell
+                    out.append(f"\033[38;2;{t[0]};{t[1]};{t[2]};48;2;{b[0]};{b[1]};{b[2]}m")
+                    last = cell
+                out.append("▀")
+            lines.append("".join(out) + OFF)
+        return lines
+
+    def paint(self, lines, top, left):
+        sys.stdout.write("".join(f"\033[{top + i + 1};{left + 1}H{ln}" for i, ln in enumerate(lines)))
+        sys.stdout.flush()
+
+    def draw(self):
+        W, H = shutil.get_terminal_size()
+        cw, ch = cell_px()
+        aw, ah = W, max(1, H - 2)  # header + footer
+        if self.sharp:
+            s = min(aw * cw / self.iw, ah * ch / self.ih)
+            if not self.fit:
+                s = min(s, 1.0)
+            pw, ph = max(1, round(self.iw * s)), max(1, round(self.ih * s))
+            cols = max(1, min(aw, len(DIACRITICS), -(-pw // cw)))
+            rows = max(1, min(ah, len(DIACRITICS), -(-ph // ch)))
+            pw, ph = min(pw, cols * cw), min(ph, rows * ch)
+            mode = f"sharp · {round(s * 100)}%"
+        else:  # each cell = cw × ch/2 pixels of the picture
+            s = min(aw * cw / self.iw, ah * ch / self.ih)
+            cols = max(1, min(aw, round(self.iw * s / cw)))
+            rows = max(1, min(ah, round(self.ih * s / ch)))
+            mode = "blocks"
+        size = os.path.getsize(self.path)
+        hsize = next(f"{size / d:.1f} {u}".replace(".0 ", " ") for d, u in ((1 << 30, "GB"), (1 << 20, "MB"), (1 << 10, "KB"), (1, "B"))
+                     if size >= d or u == "B")
+        head = f" {BOLD}{self.name}{OFF}{DIM}  ·  {self.iw}×{self.ih}  ·  {self.codec}  ·  {hsize}  ·  {mode}{OFF}"
+        keys = "t " + ("blocks" if self.sharp else "sharp") + ("  ·  z " + ("actual size" if self.fit else "fit window") if self.sharp else "")
+        foot = f"\033[{H};1H\033[2K{DIM} {self.msg or keys + '  ·  b browser  ·  D download  ·  q close'}{OFF}"
+        top, left = 1 + (ah - rows) // 2, (W - cols) // 2
+        sys.stdout.write("\033[?25l\033[2J\033[H" + head)
+        sys.stdout.flush()
+        try:
+            if self.sharp:
+                self.sharp_draw(cols, rows, pw, ph, top, left, H)
+            else:
+                self.paint(self.blocks(cols, rows), top, left)
+        except RuntimeError as e:
+            sys.stdout.write(f"\033[{top + rows // 2 + 1};1H\033[2K ✗ {e}")
+        sys.stdout.write(foot)
+        sys.stdout.flush()
+        self.msg = ""
+
+    def key(self):
+        r, _, _ = select.select([0], [], [], 0.25)  # wakes up to notice a resize
+        if not r:
+            return ""
+        b = os.read(0, 64)
+        if b == b"\033":  # lone Esc vs. an escape sequence
+            return "esc"
+        return b.decode(errors="ignore")
+
+
+def daemon(flag, path):
+    """b / D: hand the file to ftree-audio (browser tab / download), its result goes to tmux's message line."""
+    py, audio = os.environ.get("FTREE_PY") or sys.executable, os.environ.get("FTREE_AUDIO") or \
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-audio")
+    r = subprocess.run([py, audio, flag, path], capture_output=True, text=True)
+    return (r.stdout.strip().splitlines() or [r.stderr.strip() or ""])[-1]
+
+
+def main(path):
+    sys.stdout.write("\033[?25l\033[2J"); sys.stdout.flush()
+    job = ThreadPoolExecutor(1).submit(Viewer, path)  # ffprobe + tmux lookups: the spinner shows meanwhile
+    Spinner.wait(job, shutil.get_terminal_size().lines // 2)
+    v = job.result()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    resized = []
+    signal.signal(signal.SIGWINCH, lambda *_: resized.append(1))
+    try:
+        tty.setcbreak(fd)
+        v.draw()
+        while True:
+            k = v.key()
+            if resized:
+                resized.clear(); v.draw(); continue
+            if k in ("q", "Q", "esc", "\x03"):
+                break
+            if k == "t":
+                v.kitty_free()
+                if not v.sharp and v.tty_fd is None and os.environ.get("TMUX"):
+                    v.msg = "sharp needs ftree's pane (open the picture from ftree)"
+                else:
+                    v.sharp = not v.sharp
+                v.draw()
+            elif k == "z" and v.sharp:
+                v.fit = not v.fit; v.draw()
+            elif k == "b":
+                v.msg = daemon("--page", path) or "sent to the browser tab"; v.draw()
+            elif k == "D":
+                v.msg = daemon("--fetch", path) or "download started"; v.draw()
+            elif k == "\x0c":
+                v.draw()
+    finally:
+        v.kitty_free()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write(f"{OFF}\033[?25h\033[2J\033[H")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit()
+    try:
+        main(sys.argv[1])
+    except RuntimeError as e:
+        print(f"ftree-image: {os.path.basename(sys.argv[1])}: {e}\n\npress any key")
+        try:
+            tty.setcbreak(0); os.read(0, 16)
+        except OSError:
+            pass
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass

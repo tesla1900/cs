@@ -1,0 +1,1 @@
+{ "name": "usage-dock", "version": "0.1.0", "description": "Mini usage bars above the prompt", "types": "./types/index.d.ts" }

@@ -1,0 +1,1626 @@
+#!/usr/bin/python3
+"""ftree-audio — browser audio player that ftree drives, like VS Code's audio preview over Remote SSH.
+
+One daemon per user on 127.0.0.1:8790, started by ftree on first use and shared by every ftree pane.
+Reach it from your laptop through an SSH tunnel (LocalForward 8790 localhost:8790) and keep the tab
+open: Enter on an audio file in ftree switches the tab to it and plays it.
+
+  ftree-audio            run the server (ftree starts it detached; no need to run it by hand)
+  ftree-audio --stop     stop a running server
+Access needs a token (~/.config/ftree/audio_token): the link ftree shows carries it once, then a cookie.
+b on an HTML file in ftree shows that page in the same tab (real browser rendering: CSS, JS, charts);
+its folder is served under an unguessable /view/<key>/ path so relative css/js/images load, sandboxed
+so the page's own scripts can't reach the player's API or other files. b on a picture or PDF shows it
+there too (PDFs unsandboxed: browsers refuse to show a PDF in a sandboxed frame; their viewer runs apart
+from the page), b on Word / Excel / PowerPoint shows the HTML version ftree-docs made of it.
+Formats browsers can't play (mu-law/A-law telephony wav, AMR, AIFF, WMA, ...) are converted with ffmpeg
+for playback and cached in ~/.cache/ftree/audio; Download always gives the original file.
+D in ftree downloads a file (or a folder as .zip, built while it streams) through the same tab, so no
+extra tunnel: only the tab opened with that person's ?u=<name> link gets it (several people share this
+daemon), else ftree shows a direct link. Folder zips leave out .git, node_modules, .venv, caches.
+
+  ftree-audio --download <path> [user]    the "no tab open" box ftree shows for D
+  ftree-audio --setup [user]              box with the one-line installs of ftree-get (S in ftree)
+  ftree-audio --installer sh|ps1 [user]   print that installer (~/ftree-setup fetches it over ssh)
+  ftree-audio --fetch <path>              D inside ftree's previews (vim / less popups)
+  ftree-audio --page <path>               b inside the image preview: show the file in the browser tab
+ftree-get, a small helper on your own computer (Linux / macOS shell script, Windows PowerShell), makes D
+save straight into your Downloads folder and lets you drop files onto ftree: ftree sends it the dropped
+local paths, it asks you to confirm, then uploads them here. Its templates are in ~/.local/share/ftree/agent;
+/agent.sh and /agent.ps1 serve them as installers with the token filled in.
+"""
+import collections, getpass, hashlib, html, json, mimetypes, os, re, secrets, shutil, signal, socket, subprocess, sys
+import tarfile, tempfile, threading, time, zipfile
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "9"
+HOST, PORT = "127.0.0.1", int(os.environ.get("FTREE_AUDIO_PORT", "8790"))
+CONF = os.path.expanduser("~/.config/ftree")
+TOKEN_FILE = os.path.join(CONF, "audio_token")
+CACHE = os.path.expanduser("~/.cache/ftree/audio")
+AGENT_DIR = os.path.expanduser("~/.local/share/ftree/agent")  # ftree-get templates (see /agent.sh, /agent.ps1)
+AUDIO_EXT = {"wav", "wave", "mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "webm", "weba",
+             "aiff", "aif", "aifc", "amr", "au", "snd", "mka", "caf", "spx", "ac3", "mp2", "gsm", "voc"}
+# codecs every current browser plays straight from the file; anything else is converted to 16-bit wav
+NATIVE = {"pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8", "mp3", "flac", "vorbis", "opus", "aac"}
+NATIVE_FMT = {"wav", "mp3", "flac", "ogg", "mov,mp4,m4a,3gp,3g2,mj2", "aac", "matroska,webm"}
+# folder downloads: left out of the zip / stored without deflate (already compressed, or model weights)
+ZIP_SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".DS_Store"}
+ZIP_STORE = {"zip", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "jar", "whl", "mp3", "mp4", "m4a", "aac", "ogg",
+             "opus", "flac", "webm", "mkv", "mov", "avi", "png", "jpg", "jpeg", "gif", "webp", "pdf", "docx",
+             "xlsx", "pptx", "pt", "pth", "bin", "safetensors", "gguf", "onnx", "npz", "parquet"}
+
+
+# Local mode (cs installed on your own laptop with install.sh --local): no ssh tunnel and no helper. Pages, PDFs and
+# office files open in your own apps, D shows the file in Finder / your file manager, the audio player tab is
+# opened in your browser by itself.
+LOCAL = os.environ.get("CS_LOCAL") == "1" or os.path.exists(os.path.expanduser("~/.config/cs/local"))
+
+
+def os_open(target, reveal=False):
+    """Open a file / URL with the laptop's own apps (macOS open, Linux xdg-open); reveal = select it in the file
+    manager. True if something was started."""
+    if sys.platform == "darwin":
+        cmd = ["open", "-R", target] if reveal else ["open", target]
+    elif reveal and shutil.which("dbus-send"):  # Nautilus / Dolphin / Nemo: select the file in its folder
+        uri = "file://" + urllib.parse.quote(os.path.abspath(target))
+        cmd = ["dbus-send", "--session", "--print-reply", "--reply-timeout=3000", "--dest=org.freedesktop.FileManager1",
+               "--type=method_call",
+               "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+               f"array:string:{uri}", "string:"]
+    elif shutil.which("xdg-open"):
+        cmd = ["xdg-open", os.path.dirname(os.path.abspath(target)) if reveal else target]
+    else:
+        return False
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, start_new_session=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.returncode and reveal and sys.platform != "darwin" and shutil.which("xdg-open"):
+        return os_open(os.path.dirname(os.path.abspath(target)))  # no FileManager1 service: open the folder
+    return r.returncode == 0
+
+
+def tab_url(user=""):
+    """The browser player tab (one per person; ?u= picks whose downloads it takes)."""
+    return f"http://localhost:{PORT}/?" + urllib.parse.urlencode({"t": token(), **({"u": user} if user else {})})
+
+
+def is_audio(path):
+    return "." in path and path.rsplit(".", 1)[-1].lower() in AUDIO_EXT
+
+
+def who():
+    """Which person this is: the cs tmux session claude-<name> (several people share this daemon), else CS_USER."""
+    if os.environ.get("FTREE_USER"):  # set by ftree for its popups
+        return os.environ["FTREE_USER"]
+    try:
+        cmd = ["tmux", "display-message", "-p"] + (["-t", os.environ["TMUX_PANE"]] if os.environ.get("TMUX_PANE") else [])
+        s = subprocess.run(cmd + ["#S"], capture_output=True, text=True, timeout=2).stdout.strip() \
+            if os.environ.get("TMUX") else ""
+    except (OSError, subprocess.TimeoutExpired):
+        s = ""
+    return s[len("claude-"):] if s.startswith("claude-") else os.environ.get("CS_USER", "")
+
+
+def token():
+    try:
+        with open(TOKEN_FILE) as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    os.makedirs(CONF, exist_ok=True)
+    tok = secrets.token_urlsafe(18)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok)
+    return tok
+
+
+def probe(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format",
+                              "-show_streams", "-select_streams", "a:0", path],
+                             capture_output=True, timeout=15).stdout
+        d = json.loads(out or b"{}")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        d = {}
+    s = (d.get("streams") or [{}])[0]
+    fmt = d.get("format") or {}
+    return {"codec": s.get("codec_name"), "codec_long": s.get("codec_long_name"),
+            "sample_rate": int(s.get("sample_rate") or 0), "channels": s.get("channels"),
+            "layout": s.get("channel_layout"), "bits": s.get("bits_per_sample") or s.get("bits_per_raw_sample"),
+            "duration": float(fmt.get("duration") or s.get("duration") or 0),
+            "bit_rate": int(fmt.get("bit_rate") or 0), "format": fmt.get("format_name"),
+            "format_long": fmt.get("format_long_name"), "tags": fmt.get("tags") or {}}
+
+
+_conv_lock = threading.Lock()
+
+
+def playable(path, info):
+    """File to stream to the browser: the original, or a cached 16-bit wav conversion."""
+    if info.get("codec") in NATIVE and info.get("format") in NATIVE_FMT:
+        return path, False
+    st = os.stat(path)
+    key = hashlib.sha1(f"{path}\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()
+    out = os.path.join(CACHE, key + ".wav")
+    with _conv_lock:
+        if not os.path.exists(out):
+            os.makedirs(CACHE, exist_ok=True)
+            tmp = out + ".part"
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-vn", "-c:a", "pcm_s16le",
+                                "-f", "wav", tmp], capture_output=True, timeout=600)
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.decode(errors="replace")[-400:] or "ffmpeg failed")
+            os.replace(tmp, out)
+            prune_cache()
+    return out, True
+
+
+def prune_cache(limit=2_000_000_000):
+    try:
+        files = sorted((os.path.join(CACHE, f) for f in os.listdir(CACHE)), key=os.path.getmtime)
+        total = sum(os.path.getsize(f) for f in files)
+        while files and total > limit:
+            f = files.pop(0); total -= os.path.getsize(f); os.remove(f)
+    except OSError:
+        pass
+
+
+class State:
+    """What the browser tabs should show; ftree posts here, tabs follow it over server-sent events."""
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.event = None   # last open/page: a fresh tab starts on it
+        self.log = collections.deque(maxlen=32)  # recent events, so a download isn't lost behind the next one
+        self.tabs = 0
+        self.users = collections.Counter()  # tabs per ?u=<name>
+        self.claimed = set()  # seqs of downloads someone took (only one tab / helper gets each)
+        self.served = {}    # path -> when /download last sent it (the D box's hand-off skips those)
+        self.agents = collections.Counter()  # ftree-get helpers connected, per person
+        self.agent_info = {}  # connection -> {"user", "os", "dest", "v"}
+        self.targets = {}   # person -> "target" event: the folder selected in ftree (browser drop zone)
+
+    def push(self, event):
+        with self.cond:
+            self.seq += 1
+            ev = dict(event, seq=self.seq)
+            self.log.append(ev)
+            if ev["type"] in ("open", "page"):
+                self.event = ev
+            elif ev["type"] == "target":
+                self.targets[ev["user"]] = ev
+            self.cond.notify_all()
+
+    def tabs_for(self, user):
+        return self.users[user] if user else self.tabs
+
+    def agents_for(self, user):
+        return self.agents[user] if user else sum(self.agents.values())
+
+    def take(self, seq):  # under cond: first taker wins
+        if seq in self.claimed:
+            return False
+        self.claimed.add(seq)
+        if len(self.claimed) > 400:
+            self.claimed = {x for x in self.claimed if x > self.seq - 100}
+        return True
+
+    def newest_agent(self, user):  # under cond: the helper that connected last (the computer just ssh'd from)
+        conns = [c for c, a in self.agent_info.items() if a["user"] == user]
+        return conns[-1] if conns else None
+
+    def wants(self, ev, user, agent, conn=None):
+        """Under cond: does this connection (browser tab, or helper when agent) get the event?"""
+        kind = ev["type"]
+        if kind in ("pick", "clip"):  # u / U in ftree, Alt+V (cs-paste): that person's newest helper only
+            return bool(agent) and ev["user"] == user and self.newest_agent(user) is conn
+        if kind == "download":  # the asking person's helper if they have one, else their tab; one of them only
+            if ev["user"] and ev["user"] != user:
+                return False
+            if not agent and self.agents_for(ev["user"]):
+                return False
+            return self.take(ev["seq"])
+        if kind == "upload":  # every helper of that person: the one whose computer has the files claims it
+            return bool(agent) and ev["user"] == user
+        if agent:
+            return False
+        if kind == "target":
+            return ev["user"] == user
+        return True
+
+
+JOBS, _jobs_lock = {}, threading.Lock()  # downloads a helper saves / uploads it sends, for ftree to follow
+
+
+def new_job(**kw):
+    jid = secrets.token_urlsafe(9)
+    now = time.time()
+    with _jobs_lock:
+        # an upload still running is kept (a big folder can take hours), up to a day
+        for k in [k for k, j in JOBS.items() if now - j["t"] > (86400 if j["state"] == "uploading" else 3600)]:
+            del JOBS[k]
+        JOBS[jid] = dict({"state": "sent"}, **kw, id=jid, t=now, files=[], bytes=0, msg="", claimed=False)
+    return jid
+
+
+class Cancelled(Exception):
+    pass
+
+
+def discard(d, names):
+    """Cancel: remove what an upload already put into folder d (names as place_file / place_tree return them)."""
+    for n in names:
+        p = os.path.join(d, n.rstrip("/"))
+        if os.path.dirname(p) != d.rstrip("/"):  # only direct entries of d
+            continue
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"discard {p}: {e}", file=sys.stderr, flush=True)
+
+
+def placed(j, names):
+    """An item of job j landed: remember it, or (job cancelled meanwhile) remove it again."""
+    with _jobs_lock:
+        late = j["state"] == "cancelled"
+        if not late:
+            j["files"] += names
+    if late:
+        discard(j["dest"], names)
+    return not late
+
+
+def job_view(j):
+    return {k: j[k] for k in ("id", "kind", "state", "files", "bytes", "msg", "claimed", "dest", "pick") if k in j} | \
+        {"age": time.time() - j["t"]}
+
+
+def unique_name(d, name, isdir=False):
+    stem, ext = (name, "") if isdir else os.path.splitext(name)
+    if not stem:
+        stem, ext = name, ""
+    i = 0
+    while True:
+        cand = name if i == 0 else f"{stem} ({i}){ext}"
+        if not os.path.lexists(os.path.join(d, cand)):
+            return cand
+        i += 1
+
+
+def place_file(tmp, d, name):
+    """Move tmp to d/name without overwriting anything (name (1).ext ... when taken). -> final name"""
+    while True:
+        cand = unique_name(d, name)
+        try:
+            os.link(tmp, os.path.join(d, cand))  # fails if someone created it meanwhile
+            os.unlink(tmp)
+            return cand
+        except FileExistsError:
+            continue
+        except OSError:  # no hard links on this filesystem
+            os.rename(tmp, os.path.join(d, cand))
+            return cand
+
+
+def place_tree(src_dir, d):
+    """Entries of an unpacked upload -> into d, each renamed if taken. -> final names"""
+    out = []
+    for e in sorted(os.listdir(src_dir)):
+        p = os.path.join(src_dir, e)
+        if os.path.isdir(p) and not os.path.islink(p):
+            cand = unique_name(d, e, isdir=True)
+            os.rename(p, os.path.join(d, cand))
+            out.append(cand + "/")
+        else:
+            out.append(place_file(p, d, e))
+    return out
+
+
+def safe_name(name):
+    name = os.path.basename(name.replace("\\", "/").rstrip("/"))
+    if name in ("", ".", "..") or any(c in name for c in "\0\r\n\t"):
+        raise ValueError("bad file name")
+    return name
+
+
+class Body:
+    """Request body as a file (Content-Length or chunked, as curl -T - sends), counting bytes."""
+    def __init__(self, handler, on_bytes=None):
+        self.r = handler.rfile
+        self.chunked = "chunked" in handler.headers.get("Transfer-Encoding", "").lower()
+        self.left = 0 if self.chunked else int(handler.headers.get("Content-Length") or 0)
+        self.done = False
+        self.on_bytes = on_bytes
+
+    def read(self, size=-1):
+        if self.done:
+            return b""
+        if size is None or size < 0:
+            size = 1 << 20
+        if self.chunked and self.left == 0:
+            line = self.r.readline()
+            n = int(line.split(b";")[0].strip() or b"0", 16)
+            if n == 0:
+                while self.r.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                self.done = True
+                return b""
+            self.left = n
+        if self.left <= 0:
+            self.done = True
+            return b""
+        b = self.r.read(min(size, self.left))
+        if not b:
+            raise ConnectionError("upload cut off")
+        self.left -= len(b)
+        if self.chunked and self.left == 0:
+            self.r.readline()  # CRLF after each chunk
+        if self.on_bytes:
+            self.on_bytes(len(b))
+        return b
+
+    def drain(self):
+        while self.read(1 << 20):
+            pass
+
+
+def save_upload(body, d, name, kind):
+    """One uploaded item into folder d: a file, or a folder sent as .tar.gz (helpers on Linux / macOS)
+    or .zip (Windows). Nothing is overwritten. -> final names"""
+    tmpdir = tempfile.mkdtemp(prefix=".ftree-upload-", dir=d)
+    try:
+        if kind == "file":
+            tmp = os.path.join(tmpdir, "f")
+            with open(tmp, "wb") as f:
+                shutil.copyfileobj(body, f, 1 << 20)
+            return [place_file(tmp, d, name)]
+        unpack = os.path.join(tmpdir, "x")
+        os.mkdir(unpack)
+        if kind == "tgz":
+            with tarfile.open(fileobj=body, mode="r|gz") as tf:
+                tf.extractall(unpack, filter="data")  # no absolute paths, .., device files or links out
+        elif kind == "zip":
+            tmp = os.path.join(tmpdir, "z.zip")
+            with open(tmp, "wb") as f:
+                shutil.copyfileobj(body, f, 1 << 20)
+            with zipfile.ZipFile(tmp) as z:
+                z.extractall(unpack)  # zipfile drops absolute paths and ..
+        else:
+            raise ValueError("bad kind")
+        return place_tree(unpack, d)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def server_addr():
+    """This server as the laptops' ssh config knows it: FTREE_SERVER_HOST, else the address ssh came in on."""
+    if os.environ.get("FTREE_SERVER_HOST"):
+        return os.environ["FTREE_SERVER_HOST"]
+    parts = os.environ.get("SSH_CONNECTION", "").split()
+    if len(parts) >= 3:
+        return parts[2]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("8.8.8.8", 53))
+            return sk.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+
+
+def installer(kind, user):
+    """install.sh / install.ps1 with ftree-get inside and this server's details filled in."""
+    ext = "sh" if kind == "sh" else "ps1"
+    with open(os.path.join(AGENT_DIR, f"install.{ext}")) as f:
+        inst = f.read()
+    with open(os.path.join(AGENT_DIR, f"ftree-get.{ext}")) as f:
+        helper = f.read()
+    fill = {"__PORT__": str(PORT), "__TOKEN__": token(), "__USER__": user, "__SERVER__": server_addr(),
+            "__SUSER__": getpass.getuser()}
+    for k, v in fill.items():
+        helper = helper.replace(k, v)
+    inst = inst.replace("__HELPER__", helper.rstrip("\n"))
+    for k, v in fill.items():
+        inst = inst.replace(k, v)
+    return inst
+
+
+STATE = State()
+
+# HTML pages opened with b: key -> folder served under /view/<key>/ (relative css/js/images work)
+PAGES, _pages_lock = {}, threading.Lock()
+# opaque origin even when opened as its own tab: the page's scripts can't use the player cookie
+PAGE_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"
+
+
+def page_url(path):
+    d = os.path.realpath(os.path.dirname(path))
+    with _pages_lock:
+        key = next((k for k, v in PAGES.items() if v == d), None)
+        if not key:
+            key = secrets.token_urlsafe(12)
+            PAGES[key] = d
+            while len(PAGES) > 200:
+                PAGES.pop(next(iter(PAGES)))
+    return f"/view/{key}/" + urllib.parse.quote(os.path.basename(path))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ftree-audio/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    # ---- auth: ?t=<token> once (sets a cookie), header X-Ftree-Token for ftree itself ----
+    def authed(self, q):
+        tok = token()
+        if secrets.compare_digest(self.headers.get("X-Ftree-Token", ""), tok):
+            return True
+        if secrets.compare_digest(q.get("t", [""])[0], tok):
+            return True
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ftree_audio" and secrets.compare_digest(v, tok):
+                return True
+        return False
+
+    def send(self, code, body, ctype="text/plain; charset=utf-8", headers=()):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def json(self, obj, code=200):
+        self.send(code, json.dumps(obj), "application/json")
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/status":  # no auth: ftree uses it to see whether the daemon is up
+            with STATE.cond:
+                helpers = [{k: a[k] for k in ("user", "os", "v")} for a in STATE.agent_info.values()]
+            return self.json({"app": "ftree-audio", "version": VERSION, "pid": os.getpid(), "tabs": STATE.tabs,
+                              "users": dict(STATE.users), "agents": dict(STATE.agents), "helpers": helpers})
+        if u.path == "/favicon.ico":
+            return self.send(204, b"")
+        if u.path.startswith("/view/"):  # the key in the path is the access check (see page_url)
+            return self.view(u.path)
+        if not self.authed(q):
+            return self.send(403, FORBIDDEN, "text/html; charset=utf-8")
+        path = q.get("p", [""])[0]
+        try:
+            if u.path == "/":
+                cookie = ("Set-Cookie", f"ftree_audio={token()}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict")
+                if "t" in q:  # drop the token from the address bar once the cookie is set
+                    keep = urllib.parse.urlencode({k: v[0] for k, v in q.items() if k != "t"})
+                    return self.send(302, b"", headers=[cookie, ("Location", "/" + ("?" + keep if keep else ""))])
+                return self.send(200, PAGE, "text/html; charset=utf-8", [cookie])
+            if u.path == "/events":
+                return self.events(q.get("u", [""])[0])
+            if u.path == "/agent-events":
+                return self.events(q.get("u", [""])[0], agent={"os": q.get("os", ["?"])[0][:20],
+                                   "v": q.get("v", ["?"])[0][:10], "dest": q.get("dest", [""])[0][:300]})
+            if u.path in ("/agent.sh", "/agent.ps1"):
+                user = q.get("u", [""])[0]
+                if not re.fullmatch(r"[A-Za-z0-9._-]{0,40}", user):
+                    return self.send(400, b"bad user name")
+                return self.send(200, installer(u.path[-2:] if u.path.endswith("sh") else "ps1", user))
+            if u.path == "/job":
+                with _jobs_lock:
+                    j = JOBS.get(q.get("id", [""])[0])
+                    return self.json(job_view(j) if j else {"error": "no such job"}, 200 if j else 404)
+            if u.path == "/info":
+                return self.info(path)
+            if u.path == "/audio":
+                return self.audio(path)
+            if u.path == "/download":
+                STATE.served[os.path.abspath(path)] = time.time()
+                if os.path.isdir(path):
+                    return self.zip_dir(path)
+                return self.file(path, download=True)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:
+            return self.json({"error": str(e)}, 500)
+        self.send(404, b"not found")
+
+    def do_POST(self):
+        u = urllib.parse.urlsplit(self.path)
+        if not self.authed({}):
+            return self.send(403, b"forbidden")
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n)
+        try:
+            if raw.lstrip()[:1] in (b"{", b""):  # ftree sends JSON; helpers send form fields (curl --data-urlencode)
+                body = json.loads(raw or b"{}")
+            else:
+                body = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode(), keep_blank_values=True).items()}
+        except ValueError:
+            body = {}
+        if u.path == "/play":
+            path = os.path.abspath(body.get("path", ""))
+            if not os.path.isfile(path):
+                return self.json({"error": "no such file"}, 404)
+            STATE.push({"type": "open", "path": path})
+            return self.json({"ok": True, "tabs": STATE.tabs})
+        if u.path == "/page":
+            path = os.path.abspath(body.get("path", ""))
+            if not os.path.isfile(path):
+                return self.json({"error": "no such file"}, 404)
+            STATE.push({"type": "page", "path": path, "url": page_url(path)})
+            return self.json({"ok": True, "tabs": STATE.tabs})
+        if u.path == "/fetch":  # D in ftree: the tab of that person downloads the file / folder zip
+            path = os.path.abspath(body.get("path") or "/nonexistent/")
+            if not body.get("path") or not os.path.exists(path):
+                return self.json({"error": "no such file"}, 404)
+            user = body.get("user") or ""
+            if STATE.served.get(path, 0) >= body.get("unless_since", time.time() + 1):
+                return self.json({"ok": True, "skipped": True, "tabs": STATE.tabs_for(user)})
+            name = os.path.basename(path.rstrip("/")) + (".zip" if os.path.isdir(path) else "")
+            jid = new_job(kind="download", user=user, path=path, name=name)
+            STATE.push({"type": "download", "id": jid, "path": path, "name": name, "user": user,
+                        "url": "/download?p=" + urllib.parse.quote(path)})
+            return self.json({"ok": True, "id": jid, "tabs": STATE.tabs_for(user), "agents": STATE.agents_for(user)})
+        if u.path == "/upload-request":  # files dropped onto ftree: the helper on that computer sends them
+            user = body.get("user") or ""
+            dest = os.path.abspath(body.get("dest") or "/nonexistent/")
+            paths = [p for p in body.get("paths") or [] if isinstance(p, str) and p]
+            if not body.get("dest") or not os.path.isdir(dest):
+                return self.json({"error": "no such folder"}, 404)
+            if not paths or len(paths) > 500 or any(c in "".join(paths) + dest for c in "\t\r\n"):
+                return self.json({"error": "bad paths"}, 400)
+            if not STATE.agents_for(user):
+                return self.json({"error": "no-helper"})
+            jid = new_job(kind="upload", user=user, dest=dest, state="waiting")
+            STATE.push({"type": "upload", "id": jid, "dest": dest, "paths": paths, "user": user})
+            return self.json({"ok": True, "id": jid})
+        if u.path == "/pick-request":  # u / U in ftree: a file / folder picker on that person's computer
+            user = body.get("user") or ""
+            dest = os.path.abspath(body.get("dest") or "/nonexistent/")
+            kind = "folder" if body.get("kind") == "folder" else "files"
+            if not body.get("dest") or not os.path.isdir(dest) or any(c in dest for c in "\t\r\n"):
+                return self.json({"error": "no such folder"}, 404)
+            with STATE.cond:
+                newest = STATE.agent_info.get(STATE.newest_agent(user))
+            if not newest:
+                return self.json({"error": "no-helper"})
+            if not str(newest.get("v", "")).isdigit() or int(newest["v"]) < 2:
+                return self.json({"error": "old-helper"})
+            jid = new_job(kind="upload", user=user, dest=dest, state="waiting", pick=kind)
+            STATE.push({"type": "pick", "id": jid, "dest": dest, "kind": kind, "user": user})
+            return self.json({"ok": True, "id": jid})
+        if u.path == "/clip-request":  # Alt+V (cs-paste): the picture in that person's clipboard, uploaded here
+            user = body.get("user") or ""
+            dest = os.path.abspath(body.get("dest") or "/nonexistent/")
+            if not body.get("dest") or not os.path.isdir(dest) or any(c in dest for c in "\t\r\n"):
+                return self.json({"error": "no such folder"}, 404)
+            with STATE.cond:
+                newest = STATE.agent_info.get(STATE.newest_agent(user))
+            if not newest:
+                return self.json({"error": "no-helper"})
+            if not str(newest.get("v", "")).isdigit() or int(newest["v"]) < 3:
+                return self.json({"error": "old-helper"})
+            jid = new_job(kind="upload", user=user, dest=dest, state="waiting", pick="clip")
+            STATE.push({"type": "clip", "id": jid, "dest": dest, "user": user})
+            return self.json({"ok": True, "id": jid})
+        if u.path == "/job":  # a helper reporting: claim / uploading / done / cancelled / error
+            with _jobs_lock:
+                j = JOBS.get(body.get("id", ""))
+                if not j:
+                    return self.json({"ok": False, "error": "no such job"}, 404)
+                state = body.get("state", "")
+                if state == "claim":
+                    ok = not j["claimed"] and j["state"] == "waiting"
+                    if ok:
+                        j["claimed"], j["state"] = True, "confirm"
+                    return self.json({"ok": ok})
+                if state in ("uploading", "done", "cancelled", "error"):
+                    if j["state"] != "cancelled":  # cancelled in ftree: the helper's late news changes nothing
+                        j["state"], j["msg"] = state, str(body.get("msg", ""))[:500]
+                    return self.json({"ok": True})
+            return self.json({"ok": False, "error": "bad state"}, 400)
+        if u.path == "/cancel":  # ✕ in ftree / the browser tab: stop that person's upload, remove what landed
+            with _jobs_lock:
+                j = JOBS.get(body.get("id", ""))
+                if not j or j.get("kind") not in ("upload", "direct"):
+                    return self.json({"error": "no such upload"}, 404)
+                if j.get("user", "") != (body.get("user") or ""):
+                    return self.json({"error": "not your upload"}, 403)
+                if j["state"] in ("done", "error"):
+                    return self.json({"ok": False, "state": j["state"]})
+                gone, j["files"] = j["files"], []
+                j["state"], j["msg"] = "cancelled", "cancelled in ftree"
+            discard(j["dest"], gone)  # an item still on the wire stops at its next read (Body -> Cancelled)
+            return self.json({"ok": True, "removed": gone})
+        if u.path == "/direct-start":  # browser tab drop: one job for the whole drop, so ✕ can cancel it
+            user, dest = body.get("user") or "", os.path.realpath(body.get("dest") or "/nonexistent/")
+            if not body.get("dest") or not os.path.isdir(dest):
+                return self.json({"error": "no such folder"}, 404)
+            return self.json({"ok": True, "id": new_job(kind="direct", user=user, dest=dest, state="uploading")})
+        if u.path == "/target":  # folder selected in ftree: where the browser tab's drop zone uploads
+            user, d = body.get("user") or "", os.path.abspath(body.get("dir") or "/nonexistent/")
+            old = STATE.targets.get(user)
+            if body.get("dir") and os.path.isdir(d) and (not old or old["dir"] != d):
+                STATE.push({"type": "target", "user": user, "dir": d})
+            return self.json({"ok": True})
+        if u.path == "/reserve":  # browser drop of a folder: make dest/<name> (or name (1)...) first
+            dest = os.path.abspath(body.get("dest") or "/nonexistent/")
+            with _jobs_lock:
+                j = JOBS.get(body.get("job") or "")
+            if body.get("job") and (not j or j["state"] != "uploading"):
+                return self.json({"error": "upload cancelled"}, 400)
+            try:
+                name = unique_name(dest, safe_name(body.get("name", "")), isdir=True)
+                os.mkdir(os.path.join(dest, name))
+            except (ValueError, OSError) as e:
+                return self.json({"error": str(e)}, 400)
+            if j and os.path.realpath(dest) == j["dest"] and not placed(j, [name + "/"]):
+                return self.json({"error": "upload cancelled"}, 400)
+            return self.json({"ok": True, "name": name})
+        if u.path == "/cmd":
+            STATE.push({"type": "cmd", "cmd": body.get("cmd", "toggle")})
+            return self.json({"ok": True, "tabs": STATE.tabs})
+        if u.path == "/stop":
+            self.json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        self.send(404, b"not found")
+
+    def events(self, user="", agent=None):
+        """Browser tab: server-sent events. Helper (agent): plain lines, download<TAB>job<TAB>url<TAB>name /
+        upload<TAB>job<TAB>folder<TAB>path..., with "ping" lines so a dead tunnel shows (curl -Y)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8" if agent else "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        conn = object()
+        with STATE.cond:
+            if agent:
+                STATE.agents[user] += 1
+                STATE.agent_info[conn] = dict(agent, user=user)
+                first = []
+            else:
+                STATE.tabs += 1
+                STATE.users[user] += 1
+                # a fresh tab opens on whatever ftree sent last, and knows where drops go
+                first = [dict(e, initial=True) for e in (STATE.event, STATE.targets.get(user)) if e]
+            seen = STATE.seq
+
+        def enc(ev):
+            if not agent:
+                return f"data: {json.dumps(ev)}\n\n"
+            if ev["type"] == "download":
+                return "\t".join(("download", ev["id"], ev["url"], ev["name"])) + "\n"
+            if ev["type"] == "pick":
+                return "\t".join(("pick", ev["id"], ev["dest"], ev["kind"])) + "\n"
+            if ev["type"] == "clip":
+                return "\t".join(("clip", ev["id"], ev["dest"])) + "\n"
+            return "\t".join(["upload", ev["id"], ev["dest"]] + ev["paths"]) + "\n"
+        ping = b"ping" + b" " * 60 + b"\n" if agent else b": ping\n\n"
+        try:
+            self.wfile.write("".join(map(enc, first)).encode() + (b"ping\n" if agent else b": hi\n\n"))
+            self.wfile.flush()
+            while True:
+                with STATE.cond:
+                    STATE.cond.wait_for(lambda: STATE.seq != seen, timeout=5)
+                    if self.hung_up():  # don't take a download for a connection that's already gone
+                        break
+                    out = [ev for ev in STATE.log if ev["seq"] > seen and STATE.wants(ev, user, agent, conn)]
+                    seen = STATE.seq
+                self.wfile.write("".join(map(enc, out)).encode() or ping)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with STATE.cond:
+                if agent:
+                    STATE.agents[user] -= 1
+                    STATE.agent_info.pop(conn, None)
+                    if STATE.agents[user] <= 0:
+                        del STATE.agents[user]
+                else:
+                    STATE.tabs -= 1
+                    STATE.users[user] -= 1
+                    if STATE.users[user] <= 0:
+                        del STATE.users[user]
+
+    def hung_up(self):
+        """The other side closed the connection (a stopped helper, a closed tab)."""
+        import select
+        try:
+            if select.select([self.connection], [], [], 0)[0]:
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+        return False
+
+    def do_PUT(self):
+        """/upload: a helper sending an item of an upload job (into the job's folder).
+        /upload-direct: the browser tab's drop zone (folder and relative path in the headers)."""
+        u = urllib.parse.urlsplit(self.path)
+        if not self.authed({}):
+            self.close_connection = True
+            return self.send(403, b"forbidden")
+        h = lambda k: urllib.parse.unquote(self.headers.get(k, ""))
+        try:
+            if u.path == "/upload":
+                with _jobs_lock:
+                    j = JOBS.get(self.headers.get("X-Ftree-Job", ""))
+                if not j or j["state"] != "uploading":
+                    raise PermissionError("no such upload in progress")
+                def count(n):
+                    j["bytes"] += n
+                    if j["state"] == "cancelled":
+                        raise Cancelled("upload cancelled")
+                names = save_upload(Body(self, count), j["dest"], safe_name(h("X-Ftree-Name")),
+                                    self.headers.get("X-Ftree-Kind", "file"))
+                if not placed(j, names):
+                    raise Cancelled("upload cancelled")
+                return self.json({"ok": True, "names": names})
+            if u.path == "/upload-direct":
+                with _jobs_lock:
+                    j = JOBS.get(self.headers.get("X-Ftree-Job", ""))
+                if self.headers.get("X-Ftree-Job") and (not j or j["state"] != "uploading"):
+                    raise Cancelled("upload cancelled")
+                dest = os.path.realpath(h("X-Ftree-Dest"))
+                rel = [p for p in h("X-Ftree-Name").replace("\\", "/").split("/") if p]
+                if not os.path.isdir(dest) or not rel or any(p in (".", "..") for p in rel):
+                    raise ValueError("bad folder or name")
+                d = os.path.join(dest, *rel[:-1])
+                if os.path.commonpath([dest, os.path.realpath(d)]) != dest:
+                    raise ValueError("outside the folder")
+                os.makedirs(d, exist_ok=True)
+                def count(n):
+                    if j and j["state"] == "cancelled":
+                        raise Cancelled("upload cancelled")
+                names = save_upload(Body(self, count), d, safe_name(rel[-1]), "file")
+                # a file at the top of the drop is the job's; one inside a folder goes with that (reserved) folder
+                if j and len(rel) == 1 and dest == j["dest"] and not placed(j, names):
+                    raise Cancelled("upload cancelled")
+                if j and len(rel) > 1 and dest == j["dest"] and j["state"] == "cancelled":
+                    discard(dest, [rel[0] + "/"])  # cancel came while this one landed (and remade the folder)
+                    raise Cancelled("upload cancelled")
+                return self.json({"ok": True, "names": names})
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
+        except Exception as e:
+            self.close_connection = True  # the rest of the body may still be on the wire
+            return self.json({"error": str(e)}, 400)
+        self.close_connection = True
+        self.send(404, b"not found")
+
+    def info(self, path):
+        path = os.path.abspath(path)
+        if not os.path.isfile(path):
+            return self.json({"error": "no such file"}, 404)
+        info = probe(path)
+        st = os.stat(path)
+        d = os.path.dirname(path)
+        try:
+            sibs = sorted((f for f in os.listdir(d) if is_audio(f) and os.path.isfile(os.path.join(d, f))),
+                          key=str.lower)
+        except OSError:
+            sibs = []
+        info.update(path=path, name=os.path.basename(path), dir=d, size=st.st_size, mtime=st.st_mtime,
+                    converted=not (info.get("codec") in NATIVE and info.get("format") in NATIVE_FMT),
+                    siblings=sibs)
+        self.json(info)
+
+    def audio(self, path):
+        path = os.path.abspath(path)
+        if not os.path.isfile(path):
+            return self.send(404, b"no such file")
+        src, conv = playable(path, probe(path))
+        self.file(src, download=False, ctype="audio/wav" if conv else None)
+
+    def view(self, upath):
+        key, _, rel = upath[len("/view/"):].partition("/")
+        with _pages_lock:
+            root = PAGES.get(key)
+        if not root:
+            return self.send(404, b"page link expired: press b on the file in ftree again")
+        path = os.path.realpath(os.path.join(root, urllib.parse.unquote(rel)))
+        if os.path.commonpath([root, path]) != root:
+            return self.send(403, b"outside the page's folder")
+        if os.path.isdir(path):
+            path = os.path.join(path, "index.html")
+        if path.lower().endswith(".pdf"):  # the browser's own PDF viewer won't run in a sandbox
+            try:
+                return self.file(path, download=False)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        try:
+            self.file(path, download=False, extra=[("Content-Security-Policy", PAGE_CSP),
+                                                   ("Access-Control-Allow-Origin", "*")])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def file(self, path, download, ctype=None, extra=()):
+        path = os.path.abspath(path)
+        if not os.path.isfile(path):
+            return self.send(404, b"no such file")
+        size = os.path.getsize(path)
+        ctype = ctype or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if ctype == "audio/x-wav":
+            ctype = "audio/wav"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+            ctype += "; charset=utf-8"
+        start, end = 0, size - 1
+        rng = self.headers.get("Range", "")
+        partial = rng.startswith("bytes=") and not download
+        if partial:
+            a, _, b = rng[6:].split(",")[0].partition("-")
+            try:
+                if a:
+                    start, end = int(a), (int(b) if b else size - 1)
+                else:  # suffix range: last N bytes
+                    start = max(0, size - int(b))
+            except ValueError:
+                partial = False
+            end = min(end, size - 1)
+            if partial and start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                return self.end_headers()
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Cache-Control", "no-cache")
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        for k, v in extra:
+            self.send_header(k, v)
+        if download:
+            name = os.path.basename(path)
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{urllib.parse.quote(name)}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(1 << 16, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+
+    def zip_dir(self, path):
+        """Folder as <name>.zip, written straight into the response (no temp file, no size up front)."""
+        path = os.path.realpath(path)
+        base = os.path.basename(path) or "root"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(base)}.zip")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")  # length unknown: the body ends when the connection does
+        self.end_headers()
+        self.close_connection = True
+        if self.command == "HEAD":
+            return
+        out = _Sink(self.wfile)
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for d, dirs, files in os.walk(path):  # symlinked folders aren't followed
+                dirs[:] = sorted(x for x in dirs if x not in ZIP_SKIP)
+                rel = base if d == path else os.path.join(base, os.path.relpath(d, path))
+                if not dirs and not files:
+                    z.writestr(rel + "/", b"")
+                for f in sorted(files):
+                    if f in ZIP_SKIP:
+                        continue
+                    full = os.path.join(d, f)
+                    if not os.path.isfile(full):  # broken links, sockets, fifos
+                        continue
+                    kind = zipfile.ZIP_STORED if f.rsplit(".", 1)[-1].lower() in ZIP_STORE else zipfile.ZIP_DEFLATED
+                    try:
+                        z.write(full, os.path.join(rel, f), compress_type=kind)
+                    except PermissionError:
+                        continue
+        out.flush()
+
+
+class _Sink:
+    """Buffers zipfile's many small writes into socket-sized chunks (no tell(): zipfile streams then)."""
+    def __init__(self, w):
+        self.w, self.buf = w, bytearray()
+
+    def write(self, b):
+        self.buf += b
+        if len(self.buf) >= 1 << 18:
+            self.flush()
+        return len(b)
+
+    def flush(self):
+        if self.buf:
+            self.w.write(self.buf); self.buf.clear()
+        self.w.flush()
+
+
+FORBIDDEN = """<!doctype html><meta charset=utf-8><title>ftree audio</title>
+<body style="font:15px system-ui;background:#1e1e1e;color:#ccc;padding:40px">
+<h3>ftree audio player</h3><p>Open the link ftree shows (press Enter on an audio file in ftree) &mdash;
+it carries the access key once and the browser remembers it after that.</p>"""
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audio Preview</title>
+<style>
+:root{--bg:#1e1e1e;--panel:#252526;--line:#333;--fg:#cccccc;--dim:#8b8b8b;--acc:#4fc1ff;--acc2:#0e639c;
+ --wave:#5a5a5a;--played:#4fc1ff;--hover:#2a2d2e;--sel:#37373d;--err:#f48771}
+@media (prefers-color-scheme: light){:root:not([data-theme="dark"]){--bg:#ffffff;--panel:#f3f3f3;--line:#e0e0e0;
+ --fg:#333;--dim:#717171;--acc:#005fb8;--acc2:#005fb8;--wave:#c4c4c4;--played:#005fb8;--hover:#e8e8e8;--sel:#e4e6f1;--err:#c72e0f}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+.app{display:grid;grid-template-columns:240px 1fr;height:100%}
+aside{background:var(--panel);border-right:1px solid var(--line);overflow:auto;min-width:0}
+aside h4{margin:0;padding:10px 14px 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);font-weight:600}
+aside .dir{padding:0 14px 8px;color:var(--dim);font-size:11px;word-break:break-all}
+aside a{display:block;padding:3px 14px;color:var(--fg);text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+aside a:hover{background:var(--hover)} aside a.on{background:var(--sel);color:var(--acc)}
+main{display:flex;flex-direction:column;min-width:0;overflow:auto}
+header{padding:14px 22px 10px;border-bottom:1px solid var(--line)}
+h1{margin:0;font-size:17px;font-weight:600;word-break:break-all}
+.path{color:var(--dim);font-size:12px;word-break:break-all;margin-top:2px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:2px 8px;font-size:12px;color:var(--fg)}
+.chip b{color:var(--dim);font-weight:500;margin-right:4px}
+.stage{padding:22px;display:flex;flex-direction:column;gap:14px}
+.wavebox{position:relative;height:150px;background:var(--panel);border:1px solid var(--line);border-radius:6px;cursor:pointer;user-select:none}
+canvas{width:100%;height:100%;display:block}
+.wavemsg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--dim);pointer-events:none}
+.hovert{position:absolute;top:4px;padding:1px 5px;font-size:11px;background:var(--bg);border:1px solid var(--line);border-radius:3px;pointer-events:none;display:none;transform:translateX(-50%)}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+button,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:5px 10px;cursor:pointer}
+button:hover,select:hover{background:var(--hover)}
+#play{width:44px;height:44px;border-radius:50%;background:var(--acc2);border:none;color:#fff;display:flex;align-items:center;justify-content:center;padding:0}
+#play:hover{filter:brightness(1.15)} #play svg{width:20px;height:20px;fill:currentColor}
+.time{font-variant-numeric:tabular-nums;min-width:110px}
+.grow{flex:1}
+input[type=range]{accent-color:var(--acc)}
+#vol{width:90px}
+a.btn{color:#fff;background:var(--acc2);border-radius:4px;padding:6px 12px;text-decoration:none;display:inline-flex;gap:6px;align-items:center}
+a.btn:hover{filter:brightness(1.15)}
+.note{color:var(--dim);font-size:12px}
+.err{color:var(--err)}
+.empty{margin:auto;text-align:center;color:var(--dim);padding:40px}
+.empty h2{color:var(--fg);font-weight:600;font-size:18px}
+kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:3px;padding:0 4px;font-size:11px;background:var(--panel)}
+#gate{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:9}
+#gate div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:22px 28px;text-align:center;max-width:360px}
+.conn{position:fixed;right:12px;bottom:10px;font-size:11px;color:var(--dim)}
+.conn.off{color:var(--err)}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:10;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 14px;box-shadow:0 4px 18px rgba(0,0,0,.35);max-width:min(560px,calc(100% - 32px));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#toast[hidden]{display:none}
+#toast:not([hidden]){display:flex;align-items:center;gap:12px}
+#toastmsg{overflow:hidden;text-overflow:ellipsis}
+#upcancel{flex:none;font:inherit;font-size:12px;color:#fff;background:var(--err);border:0;border-radius:4px;padding:3px 10px;cursor:pointer}
+#upcancel[hidden]{display:none}
+#droppill{position:fixed;left:12px;bottom:10px;font-size:11px;color:var(--dim);max-width:calc(100% - 200px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#droppill b{color:var(--fg);font-weight:500}
+#dropzone{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:rgba(14,99,156,.28);border:3px dashed var(--acc);pointer-events:none}
+#dropzone[hidden]{display:none}
+#dropzone div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px 26px;text-align:center;max-width:min(560px,calc(100% - 32px))}
+#dropzone .path{margin-top:6px}
+#pagebox{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;background:var(--bg)}
+#pagebox[hidden]{display:none}
+.pbar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:var(--panel);border-bottom:1px solid var(--line);min-width:0}
+.pbar b{white-space:nowrap} .pbar .path{margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+.pbar a,.pbar button{font-size:12px;padding:3px 9px;white-space:nowrap}
+.pbar a{color:var(--fg);border:1px solid var(--line);border-radius:4px;text-decoration:none} .pbar a:hover{background:var(--hover)}
+#pf{flex:1;border:0;width:100%;background:#fff}
+@media (max-width:700px){.app{grid-template-columns:1fr}aside{display:none}.stage,header{padding-left:16px;padding-right:16px}}
+</style></head>
+<body>
+<div class="app">
+ <aside><h4>This folder</h4><div class="dir" id="dir"></div><nav id="list"></nav></aside>
+ <main>
+  <div class="empty" id="empty"><h2>Audio Preview</h2>
+   <p>Press <kbd>Enter</kbd> or click an audio file in ftree &mdash; it opens and plays here.</p>
+   <p>Press <kbd>b</kbd> on an HTML file in ftree &mdash; the page shows here.</p>
+   <p>Press <kbd>D</kbd> on a file or folder in ftree &mdash; it downloads to this computer (folders as .zip).</p>
+   <p>Drop files or folders onto this tab &mdash; they upload into the folder selected in ftree.</p>
+   <p class="note">Keep this tab open, like a VS Code editor tab.</p></div>
+  <div id="view" hidden>
+   <header><h1 id="name"></h1><div class="path" id="path"></div><div class="chips" id="chips"></div></header>
+   <div class="stage">
+    <div class="wavebox" id="wavebox"><canvas id="wave"></canvas><div class="wavemsg" id="wavemsg"></div><div class="hovert" id="hovert"></div></div>
+    <div class="controls">
+     <button id="play" title="Play / pause (Space)"></button>
+     <span class="time" id="time">0:00 / 0:00</span>
+     <span class="grow"></span>
+     <label title="Playback speed">Speed <select id="rate"><option>0.5</option><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label>
+     <label title="Loop"><input type="checkbox" id="loop"> Loop</label>
+     <label title="Volume (↑/↓)" style="display:inline-flex;align-items:center;gap:4px"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg><input type="range" id="vol" min="0" max="1" step="0.01" value="1"></label>
+     <a class="btn" id="dl" href="#" title="Download the original file">&#11015; Download</a>
+    </div>
+    <div class="note" id="note"></div>
+    <div class="note"><kbd>Space</kbd> play/pause &nbsp; <kbd>&larr;</kbd><kbd>&rarr;</kbd> &plusmn;5 s &nbsp; <kbd>Home</kbd> start &nbsp; <kbd>N</kbd>/<kbd>P</kbd> next/prev file &nbsp; <kbd>M</kbd> mute &nbsp; click the waveform to seek</div>
+   </div>
+  </div>
+ </main>
+</div>
+<div id="gate"><div><p>Your browser blocked autoplay.</p><button id="gatebtn">&#9654; Click to play</button>
+ <p class="note">After this one click, files you open from ftree start on their own.</p></div></div>
+<div id="pagebox" hidden><div class="pbar"><b id="pname"></b><span class="path" id="ppath"></span>
+ <button id="preload" title="Reload the page">&#8635; Reload</button><a id="pnew" target="_blank" rel="noopener" title="Open the page in its own tab">Open in new tab &#8599;</a>
+ <button id="pback" title="Back to the audio player">&#9835; Audio player</button></div>
+ <iframe id="pf" sandbox="allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe></div>
+<div class="conn" id="conn">connecting&hellip;</div>
+<div id="toast" hidden><span id="toastmsg"></span><button id="upcancel" hidden title="stop this upload and remove what it sent">✕ cancel</button></div>
+<div id="droppill" hidden></div>
+<div id="dropzone" hidden><div><b>Drop to upload</b><div class="path" id="dropdest"></div></div></div>
+<audio id="a" preload="auto"></audio>
+<script>
+const $=id=>document.getElementById(id), a=$("a");
+const ICON_PLAY='<svg viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg>', ICON_PAUSE='<svg viewBox="0 0 24 24"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>';
+let cur=null, peaks=null, waveReq=0, unlocked=false, info=null;
+const fmt=s=>{if(!isFinite(s))return"0:00";s=Math.max(0,s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=Math.floor(s%60);return(h?h+":"+String(m).padStart(2,"0"):m)+":"+String(x).padStart(2,"0")};
+const human=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
+const q=p=>encodeURIComponent(p);
+function setPlayIcon(){$("play").innerHTML=a.paused?ICON_PLAY:ICON_PAUSE}
+setPlayIcon();
+
+async function open(path,autoplay){
+  cur=path; const req=++waveReq;
+  $("empty").hidden=true; $("view").hidden=false;
+  $("name").textContent=path.split("/").pop(); $("path").textContent=path;
+  document.title=path.split("/").pop()+" · Audio Preview";
+  $("chips").innerHTML=""; $("note").textContent=""; $("note").className="note";
+  $("dl").href="/download?p="+q(path);
+  peaks=null; drawWave(); $("wavemsg").textContent="Loading…";
+  a.src="/audio?p="+q(path)+"&v="+Date.now(); a.load();
+  if(autoplay) tryPlay();
+  try{info=await (await fetch("/info?p="+q(path))).json()}catch(e){info={error:String(e)}}
+  if(req!==waveReq) return;
+  if(info.error){$("note").textContent=info.error;$("note").className="note err";return}
+  chips(info); list(info);
+  if(info.converted) $("note").textContent="Playing a converted copy ("+(info.codec||"?")+" isn't playable in browsers). Download gives the original file.";
+  loadWave(path,req);
+}
+function chips(i){
+  const c=[["Duration",fmt(i.duration)],["Sample rate",i.sample_rate?(i.sample_rate/1000)+" kHz":null],
+   ["Channels",i.channels?(i.channels===1?"mono":i.channels===2?"stereo":i.channels)+"":null],
+   ["Codec",i.codec],["Bits",i.bits||null],["Bitrate",i.bit_rate?Math.round(i.bit_rate/1000)+" kb/s":null],
+   ["Size",human(i.size)],["Modified",new Date(i.mtime*1000).toLocaleString()]];
+  $("chips").innerHTML=c.filter(x=>x[1]).map(([k,v])=>`<span class="chip"><b>${k}</b>${String(v).replace(/</g,"&lt;")}</span>`).join("");
+}
+function list(i){
+  $("dir").textContent=i.dir;
+  $("list").innerHTML="";
+  for(const f of i.siblings){const el=document.createElement("a");el.textContent=f;el.title=f;
+    const p=i.dir+"/"+f; if(p===i.path) el.className="on"; el.onclick=()=>open(p,true); $("list").appendChild(el)}
+  const on=$("list").querySelector(".on"); if(on) on.scrollIntoView({block:"nearest"});
+}
+function step(d){if(!info||!info.siblings)return;const n=info.siblings.indexOf(info.name);const nx=info.siblings[n+d];if(nx)open(info.dir+"/"+nx,true)}
+async function tryPlay(){try{await a.play();unlocked=true;$("gate").style.display="none"}catch(e){if(e.name==="NotAllowedError")$("gate").style.display="flex"}}
+$("gatebtn").onclick=()=>tryPlay();
+$("play").onclick=()=>a.paused?tryPlay():a.pause();
+a.onplay=a.onpause=a.onended=setPlayIcon;
+a.ontimeupdate=()=>{$("time").textContent=fmt(a.currentTime)+" / "+fmt(a.duration||info?.duration);drawWave()};
+a.onloadedmetadata=a.ontimeupdate;
+a.onerror=()=>{if(cur){$("note").textContent="Could not play this file in the browser.";$("note").className="note err"}};
+$("rate").onchange=e=>a.playbackRate=+e.target.value;
+$("loop").onchange=e=>a.loop=e.target.checked;
+$("vol").oninput=e=>a.volume=+e.target.value;
+a.addEventListener("loadedmetadata",()=>{a.playbackRate=+$("rate").value});
+
+// ---- waveform: decoded in the browser, peaks per pixel column ----
+async function loadWave(path,req){
+  if(info.size>150e6){$("wavemsg").textContent="";return}
+  try{
+    const buf=await (await fetch("/audio?p="+q(path))).arrayBuffer();
+    if(req!==waveReq)return;
+    const ctx=new (window.OfflineAudioContext||window.webkitOfflineAudioContext)(1,1,8000);
+    const ab=await ctx.decodeAudioData(buf);
+    if(req!==waveReq)return;
+    const N=2000, chans=[...Array(ab.numberOfChannels)].map((_,i)=>ab.getChannelData(i)), len=chans[0].length, blk=Math.max(1,Math.floor(len/N));
+    peaks=new Float32Array(N*2);
+    for(let i=0;i<N;i++){let mn=0,mx=0;const s=i*blk,e=Math.min(len,s+blk);
+      for(const ch of chans)for(let j=s;j<e;j++){const v=ch[j];if(v<mn)mn=v;else if(v>mx)mx=v}
+      peaks[2*i]=mn;peaks[2*i+1]=mx}
+    let top=0;for(const v of peaks)top=Math.max(top,Math.abs(v));
+    if(top>0)for(let i=0;i<peaks.length;i++)peaks[i]/=top;
+    $("wavemsg").textContent=""; drawWave();
+  }catch(e){if(req===waveReq)$("wavemsg").textContent="(no waveform for this file)"}
+}
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim()}
+function drawWave(){
+  const cv=$("wave"),r=cv.getBoundingClientRect(),dpr=devicePixelRatio||1;
+  if(!r.width)return;
+  if(cv.width!==Math.round(r.width*dpr)||cv.height!==Math.round(r.height*dpr)){cv.width=Math.round(r.width*dpr);cv.height=Math.round(r.height*dpr)}
+  const g=cv.getContext("2d"),W=cv.width,H=cv.height,mid=H/2;
+  g.clearRect(0,0,W,H);
+  const dur=a.duration||info?.duration||0, px=dur?a.currentTime/dur*W:0;
+  const wave=css("--wave"),played=css("--played");
+  if(peaks){const n=peaks.length/2,bar=Math.max(1,Math.round(dpr));
+    for(let x=0;x<W;x+=bar+1){const i=Math.floor(x/W*n);const mn=peaks[2*i],mx=peaks[2*i+1];
+      g.fillStyle=x<px?played:wave;const y1=mid-mx*(mid-6),y2=mid-mn*(mid-6);g.fillRect(x,y1,bar,Math.max(1,y2-y1))}}
+  else{g.fillStyle=wave;g.fillRect(0,mid,W,Math.max(1,dpr))}
+  if(dur){g.fillStyle=played;g.fillRect(Math.min(px,W-2*dpr),0,2*dpr,H)}
+}
+addEventListener("resize",drawWave);
+matchMedia("(prefers-color-scheme: light)").addEventListener("change",drawWave);
+const wb=$("wavebox");
+function frac(e){const r=wb.getBoundingClientRect();return Math.min(1,Math.max(0,(e.clientX-r.left)/r.width))}
+let drag=false;
+wb.onpointerdown=e=>{drag=true;wb.setPointerCapture(e.pointerId);seekTo(frac(e))};
+wb.onpointermove=e=>{const f=frac(e),d=a.duration||info?.duration||0,h=$("hovert");
+  h.style.display=d?"block":"none";h.style.left=(f*100)+"%";h.textContent=fmt(f*d);if(drag)seekTo(f)};
+wb.onpointerup=()=>drag=false; wb.onpointerleave=()=>$("hovert").style.display="none";
+function seekTo(f){const d=a.duration||info?.duration;if(d){a.currentTime=f*d;drawWave()}}
+
+addEventListener("keydown",e=>{
+  if(e.target.tagName==="INPUT"&&e.target.type!=="range"||e.target.tagName==="SELECT"||e.ctrlKey||e.metaKey||e.altKey)return;
+  const k=e.key;
+  if(k===" "||k==="k"){e.preventDefault();a.paused?tryPlay():a.pause()}
+  else if(k==="ArrowLeft"){e.preventDefault();a.currentTime=Math.max(0,a.currentTime-5)}
+  else if(k==="ArrowRight"){e.preventDefault();a.currentTime=Math.min(a.duration||0,a.currentTime+5)}
+  else if(k==="ArrowUp"){e.preventDefault();a.volume=Math.min(1,a.volume+.1);$("vol").value=a.volume}
+  else if(k==="ArrowDown"){e.preventDefault();a.volume=Math.max(0,a.volume-.1);$("vol").value=a.volume}
+  else if(k==="Home"){a.currentTime=0}
+  else if(k==="m"){a.muted=!a.muted}
+  else if(k==="n"){step(1)} else if(k==="p"){step(-1)}
+});
+
+// ---- follow ftree ----
+function connect(){
+  const es=new EventSource("/events"+(me?"?u="+q(me):""));
+  es.onopen=()=>{$("conn").textContent="● linked to ftree"+(me?" · "+me:"");$("conn").className="conn"};
+  es.onmessage=m=>{const ev=JSON.parse(m.data);
+    if(ev.type==="download"){ download(ev); return }
+    if(ev.type==="target"){ setTarget(ev.dir); return }
+    if(ev.type==="page"){ showPage(ev); return }
+    if(ev.type==="open"){ $("pagebox").hidden=true; if(ev.path===cur&&!ev.initial){a.currentTime=0;tryPlay()} else open(ev.path,!ev.initial||unlocked) }
+    else if(ev.type==="cmd"){ if(ev.cmd==="toggle")a.paused?tryPlay():a.pause(); else if(ev.cmd==="stop"){a.pause();a.currentTime=0} }};
+  es.onerror=()=>{$("conn").textContent="○ reconnecting to ftree…";$("conn").className="conn off"};
+}
+// ?u=<name> from the link ftree showed: this tab gets that person's D downloads
+const me=new URLSearchParams(location.search).get("u")||"";
+let toastT=0;
+let up=null;  // the drop being uploaded: {id, xhr, cancelled}; ✕ stops it and the server removes what landed
+function download(ev){
+  const l=document.createElement("a"); l.href=ev.url; l.download=ev.name; document.body.appendChild(l); l.click(); l.remove();
+  toast("⬇ "+ev.name+(ev.name.endsWith(".zip")&&!ev.path.endsWith(".zip")?"  · zipping while it downloads":""));
+}
+// ---- drop files here: they upload into the folder selected in ftree (same person, ?u=<name>) ----
+let target="";
+function setTarget(d){ target=d; $("droppill").hidden=!d; $("droppill").innerHTML=d?"⬆ drop files here &rarr; <b></b>":"";
+  if(d)$("droppill").querySelector("b").textContent=d; $("dropdest").textContent=d }
+function toast(msg,keep){ $("toastmsg").textContent=msg; $("toast").hidden=false; clearTimeout(toastT);
+  $("upcancel").hidden=!up;
+  if(!keep)toastT=setTimeout(()=>$("toast").hidden=true,5000) }
+const hasFiles=e=>[...(e.dataTransfer&&e.dataTransfer.types||[])].includes("Files");
+let dragDepth=0;
+addEventListener("dragenter",e=>{ if(!hasFiles(e))return; e.preventDefault(); dragDepth++;
+  $("dropdest").textContent=target||"select a folder in ftree first"; $("dropzone").hidden=false });
+addEventListener("dragover",e=>{ if(hasFiles(e)){ e.preventDefault(); e.dataTransfer.dropEffect=target?"copy":"none" } });
+addEventListener("dragleave",()=>{ if(--dragDepth<=0){ dragDepth=0; $("dropzone").hidden=true } });
+addEventListener("drop",e=>{ if(!hasFiles(e))return; e.preventDefault(); dragDepth=0; $("dropzone").hidden=true;
+  if(!target){ toast("Select a folder in ftree first (this tab needs the link with your name)"); return }
+  const entries=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+  if(entries.length) uploadEntries(entries,target);
+  else uploadEntries([...e.dataTransfer.files].map(f=>({isFile:true,name:f.name,file:cb=>cb(f)})),target);
+});
+const readAll=dir=>new Promise((ok,bad)=>{ const r=dir.createReader(), out=[];
+  (function more(){ r.readEntries(b=>{ if(!b.length)return ok(out); out.push(...b); more() },bad) })() });
+const fileOf=en=>new Promise((ok,bad)=>en.file(ok,bad));
+async function collect(entry,rel,out){  // -> [{rel, file}] for every file under entry
+  if(entry.isFile){ out.push({rel, file:await fileOf(entry)}); return }
+  for(const c of await readAll(entry)) await collect(c, rel+"/"+c.name, out);
+}
+$("upcancel").onclick=async()=>{ if(!up)return; const u=up; u.cancelled=true; if(u.xhr)u.xhr.abort();
+  up=null; toast("⬆ cancelling…",true);
+  const r=u.id?await fetch("/cancel",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({id:u.id,user:me})}).then(r=>r.json()).catch(()=>({})):{ok:true};
+  toast(r.ok?"⬆ upload cancelled · nothing kept":"✗ cancel: "+(r.error||r.state||"failed")) };
+function put(dest,rel,file,onp){ return new Promise((ok,bad)=>{ const x=new XMLHttpRequest();
+  if(up)up.xhr=x; x.onabort=()=>bad(new Error("cancelled"));
+  x.open("PUT","/upload-direct"); x.setRequestHeader("X-Ftree-Dest",encodeURIComponent(dest));
+  if(up&&up.id)x.setRequestHeader("X-Ftree-Job",up.id);
+  x.setRequestHeader("X-Ftree-Name",encodeURIComponent(rel)); x.upload.onprogress=e=>onp(e.loaded);
+  x.onload=()=>x.status===200?ok(JSON.parse(x.responseText)):bad(new Error((JSON.parse(x.responseText||"{}").error)||x.status));
+  x.onerror=()=>bad(new Error("connection lost")); x.send(file) }) }
+async function uploadEntries(entries,dest){
+  const jobs=[];
+  if(up){ toast("⬆ an upload is still running: wait, or ✕ cancel it first",true); return }
+  const me_up=up={id:null,xhr:null,cancelled:false};
+  try{
+    const st=await fetch("/direct-start",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({dest,user:me})}).then(r=>r.json()).catch(()=>({}));
+    me_up.id=st.id||null;  // no id (older server): uploads as before, ✕ only stops the transfer
+    for(const en of entries){
+      if(me_up.cancelled)return;
+      if(en.isFile){ jobs.push({rel:en.name, file:await fileOf(en)}); continue }
+      const r=await fetch("/reserve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dest,name:en.name,job:me_up.id})}).then(r=>r.json());
+      if(!r.name) throw new Error(r.error||"can't create folder");
+      const files=[]; await collect(en,r.name,files); jobs.push(...files);
+    }
+    const total=jobs.reduce((a,j)=>a+j.file.size,0)||1; let done=0;
+    for(const [i,j] of jobs.entries()){
+      if(me_up.cancelled)return;
+      toast(`⬆ ${i+1}/${jobs.length}  ${j.rel}`,true);
+      await put(dest,j.rel,j.file,n=>toast(`⬆ ${i+1}/${jobs.length}  ${Math.round((done+n)*100/total)}%  ${j.rel}`,true));
+      done+=j.file.size;
+    }
+    up=null;
+    toast(`✓ uploaded ${entries.length===1?entries[0].name:entries.length+" items"} → ${dest}`);
+  }catch(err){ if(!me_up.cancelled){ up=null; toast("✗ upload failed: "+err.message) } }
+  finally{ if(up===me_up)up=null }
+}
+const SANDBOX=$("pf").getAttribute("sandbox");
+function showPage(ev){
+  const u=ev.url+"?v="+Date.now(), name=ev.path.split("/").pop();
+  $("pname").textContent=name; $("ppath").textContent=ev.path; $("pnew").href=u;
+  const pf=$("pf");
+  if(/\.pdf$/i.test(ev.url)) pf.removeAttribute("sandbox"); else pf.setAttribute("sandbox",SANDBOX);
+  pf.src=u; $("pagebox").hidden=false; document.title=name+" · ftree";
+}
+$("preload").onclick=()=>{const u=$("pf").src.replace(/\?v=\d+$/,"")+"?v="+Date.now(); $("pf").src=u; $("pnew").href=u};
+$("pback").onclick=()=>{$("pagebox").hidden=true; document.title=cur?cur.split("/").pop()+" · Audio Preview":"Audio Preview"};
+connect();
+</script></body></html>
+"""
+
+
+def tabs_open():
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/status", timeout=1) as r:
+            return json.load(r).get("tabs", 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def connect_screen(name, icon="♫"):
+    """Shown in a tmux popup when no browser tab is linked yet: link + one-time tunnel setup.
+    Closes on its own as soon as a tab connects (that tab then plays the file)."""
+    import select, termios, tty
+    user = who()
+    url = tab_url(user)
+    if LOCAL and os_open(url):  # same computer: open the player tab ourselves, it plays the file once it loads
+        return
+    if os.environ.get("TMUX"):  # tmux forwards this to your laptop clipboard (OSC 52)
+        subprocess.run(["tmux", "set-buffer", "-w", url], capture_output=True)
+    host = (os.environ.get("SSH_CONNECTION", "").split() or ["", "", "this-server"])[2]
+    B, D, G, C, R = "\033[1m", "\033[2m", "\033[32m", "\033[36m", "\033[0m"
+    link = f"\033]8;;{url}\033\\{C}{url}{R}\033]8;;\033\\"
+    print(f"""
+  {B}{icon}  {name}{R}
+
+  Open ftree's preview tab in your laptop's browser {D}(link copied to clipboard){R}:
+
+      {link}
+
+  Keep that tab open: from then on every audio file you open in ftree plays there and
+  every HTML page you open with b shows there, and this box doesn't show up while it's open.
+
+  {B}Page doesn't load?{R}  This server's port {PORT} has to reach your laptop through SSH.
+  Add this line to {B}~/.ssh/config{R} on your laptop, under this server's Host, and reconnect:
+
+      {D}Host myserver
+          HostName {host}{R}
+          {G}LocalForward {PORT} localhost:{PORT}{R}
+
+  {D}(or connect once with:  ssh -L {PORT}:localhost:{PORT} ...){R}
+
+  {D}Waiting for the browser…   q / Esc to close{R}""", flush=True)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd) if os.isatty(fd) else None
+    try:
+        if old:
+            tty.setcbreak(fd)
+        while True:
+            if tabs_open():
+                print(f"\n  {G}✓ Browser linked.{R}", flush=True)
+                time.sleep(0.8)
+                return
+            if select.select([sys.stdin], [], [], 0.5)[0]:
+                if os.read(fd, 16)[:1] in (b"q", b"\x1b", b"\r", b"\n", b"\x03"):
+                    return
+    finally:
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def download_screen(path, user=""):
+    """ftree's D when this person has no linked tab: a direct link, plus the tab link so next time D just works.
+    Closes on a key, or by itself once that person's tab connects (the tab then downloads it)."""
+    import select, termios, tty, urllib.request
+    isdir = os.path.isdir(path)
+    name = os.path.basename(path.rstrip("/")) + (".zip" if isdir else "")
+    direct = f"http://localhost:{PORT}/download?" + urllib.parse.urlencode({"p": path, "t": token()})
+    tab = f"http://localhost:{PORT}/?" + urllib.parse.urlencode({"t": token(), **({"u": user} if user else {})})
+    if os.environ.get("TMUX"):
+        subprocess.run(["tmux", "set-buffer", "-w", direct], capture_output=True)
+    B, D, G, C, R = "\033[1m", "\033[2m", "\033[32m", "\033[36m", "\033[0m"
+    lnk = lambda u, text: f"\033]8;;{u}\033\\{C}{text}{R}\033]8;;\033\\"
+    host = (os.environ.get("SSH_CONNECTION", "").split() or ["", "", "this-server"])[2]
+    skip = f"\n  {D}(left out: {', '.join(sorted(ZIP_SKIP))}){R}" if isdir else ""
+    print(f"""
+  {B}⬇  {name}{R}{skip}
+
+  Click to download it to your laptop {D}(link also copied to clipboard){R}:
+
+      {lnk(direct, "download " + name)}
+
+  {B}Next time without this box:{R} press {B}S{R} in ftree once to set up the helper on your computer (D then saves
+  straight into Downloads), or keep ftree's tab open{" as " + B + user + R if user else ""} and D downloads there
+      {lnk(tab, tab)}
+
+  {D}Link doesn't load? Port {PORT} has to reach your laptop through SSH: add
+  "LocalForward {PORT} localhost:{PORT}" under this server ({host}) in ~/.ssh/config and reconnect.{R}
+
+  {D}any key closes{R}""", flush=True)
+    fd, t0 = sys.stdin.fileno(), time.time()
+    old = termios.tcgetattr(fd) if os.isatty(fd) else None
+    try:
+        if old:
+            tty.setcbreak(fd)
+        while not select.select([sys.stdin], [], [], 0.5)[0]:
+            try:
+                with urllib.request.urlopen(f"http://{HOST}:{PORT}/status", timeout=1) as r:
+                    st = json.load(r)
+            except (OSError, ValueError):
+                continue
+            if (st.get("users", {}).get(user) or st.get("agents", {}).get(user)) if user else \
+                    (st.get("tabs") or st.get("agents")):
+                req = urllib.request.Request(f"http://{HOST}:{PORT}/fetch", headers={"X-Ftree-Token": token()},
+                                             data=json.dumps({"path": path, "user": user, "unless_since": t0}).encode())
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    skipped = json.load(r).get("skipped")
+                print(f"\n  {G}✓ Tab linked{'' if skipped else ': downloading there'}.{R}", flush=True)
+                time.sleep(0.8)
+                return
+    finally:
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def install_lines(user=""):
+    """The one-line installs of ftree-get, run on your own computer: (Linux / macOS, Windows PowerShell)."""
+    q = urllib.parse.urlencode({"t": token(), **({"u": user} if user else {})})
+    return (f'curl -s "http://localhost:{PORT}/agent.sh?{q}" | sh',
+            f'irm "http://localhost:{PORT}/agent.ps1?{q}" | iex')
+
+
+def daemon_call(route, body):
+    """POST to the running daemon, starting it first if it isn't up (previews call this, not ftree)."""
+    import urllib.request
+    req = urllib.request.Request(f"http://{HOST}:{PORT}{route}", data=json.dumps(body).encode(),
+                                 headers={"X-Ftree-Token": token(), "Content-Type": "application/json"})
+    for i in range(40):
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            return {"error": f"HTTP {e.code}"}
+        except (OSError, ValueError):
+            if i == 0:
+                subprocess.Popen([sys.executable, os.path.realpath(__file__)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            time.sleep(0.1)
+    return {"error": "ftree-audio didn't start"}
+
+
+def fetch_cli(path):
+    """D inside ftree's vim / less previews: same as D in ftree, the result in tmux's message line."""
+    path = os.path.abspath(path)
+    if LOCAL:  # the file is already on this computer: show it in the file manager
+        msg = f"⬇ {os.path.basename(path)}  · shown in your file manager" if os_open(path, reveal=True) \
+            else "✗ no file manager to show it in (open / xdg-open missing)"
+        if os.environ.get("TMUX"):
+            subprocess.run(["tmux", "display-message", "-d", "4000", msg], capture_output=True)
+        print(msg); return
+    name = os.path.basename(path.rstrip("/")) + (".zip" if os.path.isdir(path) else "")
+    res = daemon_call("/fetch", {"path": path, "user": who()})
+    if res.get("error"):
+        msg = f"✗ download: {res['error']}"
+    elif res.get("agents"):
+        msg = f"⬇ {name}  · saving into Downloads on your computer"
+    elif res.get("tabs"):
+        msg = f"⬇ {name}  · downloading in the browser tab"
+    else:
+        msg = f"⬇ no helper or browser tab connected: press S in ftree to set one up"
+    if os.environ.get("TMUX"):
+        subprocess.run(["tmux", "display-message", "-d", "4000", msg], capture_output=True)
+    print(msg)
+
+
+def page_cli(path):
+    """b inside ftree's image preview: show the file in the browser tab, the result in tmux's message line."""
+    path = os.path.abspath(path)
+    if LOCAL:  # open it in the laptop's own app (browser / Preview / image viewer)
+        print(f"⧉ {os.path.basename(path)}  · opened" if os_open(path) else "✗ can't open it (open / xdg-open missing)")
+        return
+    res = daemon_call("/page", {"path": path})
+    name = os.path.basename(path)
+    if res.get("error"):
+        msg = f"✗ browser tab: {res['error']}"
+    elif res.get("tabs"):
+        msg = f"⧉ {name}  · shown in the browser tab"
+    else:
+        msg = "⧉ no browser tab open: press b on the file in ftree for the link"
+    print(msg)
+
+
+def setup_screen(user=""):
+    """S in ftree: how to install ftree-get on your computer; shows when it connects."""
+    import select, termios, tty, urllib.request
+    sh_cmd, ps_cmd = install_lines(user)
+
+    def copy(text):  # tmux forwards it to your laptop clipboard (OSC 52)
+        if os.environ.get("TMUX"):
+            subprocess.run(["tmux", "set-buffer", "-w", text], capture_output=True)
+    copy(sh_cmd)
+    B, D, G, C, Y, R = "\033[1m", "\033[2m", "\033[32m", "\033[36m", "\033[33m", "\033[0m"
+    host = server_addr()
+    text = f"""
+  {B}⬇⬆  ftree helper for your computer{R}{D}   (once per computer{", for " + user if user else ""}){R}
+
+  With it, {B}D{R} saves straight into your Downloads folder, and files you {B}drop onto ftree{R} are
+  uploaded to the folder you click (your computer asks you to confirm each upload).
+
+  Run this {B}on your own computer{R}, while you're connected with the tunnel:
+
+    {B}Linux / macOS{R} terminal {D}(copied to clipboard · click it or press l to copy again){R}
+      {C}{sh_cmd}{R}
+
+    {B}Windows{R} PowerShell {D}(click it or press w to copy){R}
+      {C}{ps_cmd}{R}
+
+  It installs the helper, adds the tunnel{" and its autostart" } to your existing ~/.ssh/config entry
+  for this server (backup first; or adds a "Host <server login>" entry), and starts it.
+
+  {D}No tunnel yet? Connect once with:  ssh -L {PORT}:localhost:{PORT} {getpass.getuser()}@{host}
+  PuTTY: Connection > SSH > Tunnels, source port {PORT}, destination localhost:{PORT}{R}
+"""
+    # which screen rows each command takes (long lines wrap), so a click on it copies it
+    cols = shutil.get_terminal_size((112, 28)).columns
+    rows, row = {}, 1
+    for ln in text.split("\n"):
+        vis = re.sub(r"\033\[[0-9;]*m", "", ln)
+        n = max(1, -(-len(vis) // cols))
+        for cmd in (sh_cmd, ps_cmd):
+            if cmd and vis.strip() == cmd:
+                rows.update({r: cmd for r in range(row, row + n)})
+        row += n
+    print(text, end="", flush=True)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd) if os.isatty(fd) else None
+    shown, note, note_until = None, "", 0
+    try:
+        if old:
+            tty.setcbreak(fd)
+            print("\033[?1000h\033[?1006h", end="", flush=True)  # mouse clicks (SGR)
+        while True:
+            try:
+                with urllib.request.urlopen(f"http://{HOST}:{PORT}/status", timeout=1) as r:
+                    st = json.load(r)
+                mine = [h for h in st.get("helpers", []) if h.get("user") == user]
+            except (OSError, ValueError):
+                mine = []
+            line = (f"  {G}✓ helper connected{R} from {', '.join(h['os'] for h in mine)}" if mine
+                    else f"  {Y}○ no helper connected yet{R}{D} (this updates by itself){R}")
+            if time.time() < note_until:
+                line += f"   {G}{note}{R}"
+            if line != shown:
+                print(f"\r\033[K{line}    {D}click / w / l copies · q closes{R}", end="", flush=True)
+                shown = line
+            if select.select([sys.stdin], [], [], 0.7)[0]:
+                data = os.read(fd, 64)
+                got = None
+                if data.startswith(b"\033[<"):  # mouse: copy on a left-button press on a command
+                    for b_, x_, y_, kind in re.findall(rb"\033\[<(\d+);(\d+);(\d+)([Mm])", data):
+                        if kind == b"M" and int(b_) == 0:
+                            got = rows.get(int(y_))
+                    if not got:
+                        continue
+                elif data in (b"w", b"W"):
+                    got = ps_cmd
+                elif data in (b"l", b"L"):
+                    got = sh_cmd
+                elif data in (b"q", b"Q", b"\033", b"\r", b"\n", b"\x03"):
+                    return
+                else:
+                    continue
+                copy(got)
+                note = "✓ Windows command copied" if got == ps_cmd else "✓ Linux / macOS command copied"
+                note_until = time.time() + 4
+    finally:
+        if old:
+            print("\033[?1006l\033[?1000l", end="", flush=True)
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def serve():
+    token()
+    try:
+        srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as e:
+        sys.exit(f"ftree-audio: can't listen on {HOST}:{PORT}: {e}")
+    srv.daemon_threads = True
+    srv.request_queue_size = 64
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit()
+    if len(sys.argv) > 1 and sys.argv[1] == "--stop":
+        import urllib.request
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:{PORT}/stop", data=b"{}",
+                                   headers={"X-Ftree-Token": token()}), timeout=3)
+            print("stopped")
+        except OSError as e:
+            print(f"not running ({e})")
+        sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--fetch":
+        fetch_cli(sys.argv[2]); sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--page":
+        page_cli(sys.argv[2]); sys.exit()
+    if len(sys.argv) > 1 and sys.argv[1] == "--setup":
+        if LOCAL:
+            print("\n  Local mode: ftree runs on this computer, so there is no helper to install.\n"
+                  "  D shows files in your file manager, b opens them in your own apps.\n\n  (any key closes)")
+            try:
+                import termios, tty
+                old = termios.tcgetattr(0); tty.setcbreak(0); os.read(0, 16); termios.tcsetattr(0, termios.TCSADRAIN, old)
+            except Exception:  # not a terminal
+                pass
+            sys.exit()
+        try:
+            setup_screen(*sys.argv[2:3])
+        except KeyboardInterrupt:
+            pass
+        sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--installer":  # ~/ftree-setup: same as /agent.sh, over ssh (no tunnel yet)
+        user = sys.argv[3] if len(sys.argv) > 3 else ""
+        if sys.argv[2] not in ("sh", "ps1") or not re.fullmatch(r"[A-Za-z0-9._-]{0,40}", user):
+            sys.exit("usage: ftree-audio --installer sh|ps1 [user]")
+        sys.stdout.write(installer(sys.argv[2], user)); sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--download":
+        try:
+            download_screen(sys.argv[2], *sys.argv[3:4])
+        except KeyboardInterrupt:
+            pass
+        sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--connect":
+        try:
+            connect_screen(sys.argv[2], *sys.argv[3:4])
+        except KeyboardInterrupt:
+            pass
+        sys.exit()
+    serve()

@@ -1,0 +1,90 @@
+# cs — a tmux workspace for Claude Code
+
+`cs` opens a tmux tab per folder: **ftree** (a VS Code-style file tree with previews) on the left,
+**Claude Code** on the right. It adds themes, a cheat sheet, attention highlights when Claude waits on
+you, and buttons in the top bar.
+
+```
+▐ claude-you ▌  1 api  ▐2 web ✕▌  +                       ~/code/web  ▃▅▂▆ 14:07  + claude  ✕ claude
+  WEB                 ┃ ╭─────────────────────────────────────────────╮
+ ▾  src               ┃ │ ✻ Welcome to Claude Code                    │
+    ●  app.ts       M ┃ ╰─────────────────────────────────────────────╯
+    README.md         ┃ >
+```
+
+It runs in two modes:
+
+| | `--local` (your laptop) | `--server` (shared box people ssh into) |
+|---|---|---|
+| sessions | one: `claude-<your login>` | one per person, `cs` asks "who are you?" |
+| `b` on a page / PDF / office file | opens in your own app | browser tab through the ssh tunnel |
+| `D` download | shows the file in Finder / file manager | saves to the laptop (helper or browser tab) |
+| drop files onto the tree | **copies** them into the folder | uploads from the laptop (helper) |
+| audio | player tab opens in your browser | player tab via the tunnel |
+| `Alt+V` picture paste | = Claude Code's own `Ctrl+V` | laptop clipboard → server → Claude |
+| `S` / `u` / `U` laptop helper | not needed | install helper / upload pickers |
+
+## Install
+
+```sh
+git clone https://github.com/tesla1900/cs.git && cd cs
+./install.sh --local                              # macOS / Linux laptop
+./install.sh --server --ssh-target user@host      # shared server
+```
+
+**Needs:** tmux 3.3+, python3 3.8+, git, vim, less 582+, and [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+**Optional:** ffmpeg (picture previews, odd audio formats), jq (status line).
+
+macOS: `brew install tmux vim less ffmpeg jq`. In iTerm2, set Profiles → Keys → Left Option key to **Esc+** so the
+Alt shortcuts work. kitty and ghostty show pictures sharp, other terminals show them as coloured blocks.
+
+The installer:
+- copies `bin/*` to `~/.local/bin`, `lib/cs/vibe.py` to `~/.local/lib/cs`, and configs to `~/.config/{cs,ftree}`
+- installs `tmux/tmux.conf` as `~/.tmux.conf`. Per-machine tweaks go in `~/.config/cs/tmux.local.conf`, which
+  survives updates. On a Mac without `tmux-256color` terminfo the installer writes `screen-256color` there.
+- puts `rich` and `pypdf` into `~/.local/lib/ftree-py` for Markdown/HTML/PDF previews
+- merges `claude/settings.template.json` into `~/.claude/settings.json`. It adds the `cs-attn` attention hooks,
+  the status line and the **usage-dock** mod (ctx / 5h / 7d usage bars above the prompt), and keeps your own settings.
+- backs up every file it replaces as `<file>.bak-<date>`
+
+It's safe to run again after `git pull`. Switch modes by re-running with the other flag. Local mode is just the
+file `~/.config/cs/local`, or `CS_LOCAL=1` in the environment.
+
+## Use
+
+```sh
+cs                  # tree | claude in the current folder
+cs new [name] [dir] # same, named / elsewhere
+cs ls [--all]       # your tabs (all people's on a server)
+cs go               # reattach after closing the terminal / reconnecting
+cs done [name]      # close a tab
+cs mode noob|pro    # noob = [+ claude] [✕ claude] buttons top right; pro = keys only
+cs vibe             # look & motion: themes dusk / arcade, animations, idle scene
+```
+
+Press **Alt+/** in tmux (or `?` in the tree) for every key. Some of them:
+
+| key | |
+|---|---|
+| Alt+←↑→↓ | move between panes |
+| Alt+[ / Alt+] / Alt+1..9 | previous / next / nth tab |
+| Alt+n / Alt+s / Alt+w | new Claude beside / below, close pane |
+| Alt+T / Alt+L | theme menu / lofi idle scene |
+| Enter (tree) | open: vim popup, rendered Markdown/HTML, office/PDF text view, live log viewer, picture, audio |
+| e / b / D (tree) | edit in vim / open in browser or app / download or reveal |
+| drag a row onto a folder | move (z undoes); folders in `~/.config/ftree/locked-folders` need "confirm" typed |
+
+## Layout
+
+```
+bin/            cs, cs-* (attention, buttons, keys sheet, paste, picker, vibe), ftree + ftree-* (audio/browser
+                daemon, docs, image, log, render previews)
+lib/cs/vibe.py  themes, palettes, sprites, idle scene: shared by everything
+config/         keys.txt (the Alt+/ sheet), vim preview config + colour schemes
+tmux/tmux.conf
+share/ftree/agent/   laptop helper (ftree-get) templates, served by ftree-audio in server mode
+ftree-setup/    one-step tunnel + helper setup people run on their laptop (server mode)
+claude/         settings template, status line, mods/usage-dock (local plugin marketplace)
+```
+
+When you add or change a key, add it to `config/cs/keys.txt` in the same change.

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""cs-paste <pane>: Alt+V in cs. Your computer's ftree-get helper reads the picture in your clipboard
+(a screenshot, a copied image, or a copied image file) and uploads it to ~/.cache/cs/paste/; its path
+is then pasted into the pane, where Claude Code attaches it as [Image #N].
+Pictures older than 7 days are deleted from ~/.cache/cs/paste/ on each use.
+Local mode (cs on your own laptop): Alt+V just sends Ctrl+V, Claude Code's own image paste."""
+import importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.error, urllib.request
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+AUDIO_BIN = os.path.join(BIN, "ftree-audio")
+DEST = os.path.expanduser("~/.cache/cs/paste")
+KEEP_DAYS = 7
+WAIT = 60  # seconds for the helper to read + upload
+
+_spec = importlib.util.spec_from_loader("ftree_audio", importlib.machinery.SourceFileLoader("ftree_audio", AUDIO_BIN))
+audio = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(audio)
+BASE = f"http://{audio.HOST}:{audio.PORT}"
+
+
+def say(pane, msg, ms=4000):
+    subprocess.run(["tmux", "display-message", "-t", pane, "-d", str(ms), msg], capture_output=True)
+
+
+def older(running, ours):
+    try:
+        return int(running) < int(ours)
+    except (TypeError, ValueError):
+        return running != ours
+
+
+def ensure_daemon():
+    """Same as ftree: start the daemon, or restart an older version, before asking it anything."""
+    try:
+        with urllib.request.urlopen(BASE + "/status", timeout=1) as r:
+            st = json.load(r)
+    except (OSError, ValueError):
+        st = None
+    if st and st.get("app") == "ftree-audio" and older(st.get("version"), audio.VERSION):
+        try:
+            os.kill(int(st["pid"]), 15)
+            time.sleep(0.3)
+        except (OSError, ValueError, KeyError):
+            pass
+        st = None
+    if not st:
+        subprocess.Popen([sys.executable, AUDIO_BIN], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=open(os.path.expanduser("~/.cache/ftree-audio.log"), "a"), start_new_session=True)
+
+
+def call(route, body=None):
+    req = urllib.request.Request(BASE + route, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Ftree-Token": audio.token(), "Content-Type": "application/json"})
+    for _ in range(30):  # a fresh daemon needs a moment to bind
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                return json.load(e)
+            except ValueError:
+                return {"error": f"HTTP {e.code}"}
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    return {"error": "ftree daemon didn't start (see ~/.cache/ftree-audio.log)"}
+
+
+def clean_old():
+    cut = time.time() - KEEP_DAYS * 86400
+    for n in os.listdir(DEST):
+        p = os.path.join(DEST, n)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cut:
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def paste(pane, path):
+    """As a (bracketed) paste, like a file dropped on the terminal: Claude Code turns it into [Image #N]."""
+    text = path.replace(" ", "\\ ") + " "
+    subprocess.run(["tmux", "set-buffer", "-b", "cs-paste", "--", text], check=True)
+    subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", "cs-paste", "-t", pane], check=True)
+
+
+def main():
+    pane = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("TMUX_PANE", "")
+    if getattr(audio, "LOCAL", False):  # on your own laptop Claude Code reads the clipboard itself: its Ctrl+V
+        subprocess.run(["tmux", "send-keys", "-t", pane, "C-v"], capture_output=True)
+        return
+    if pane:
+        os.environ["TMUX_PANE"] = pane  # who() reads the person from this pane's session
+    user = audio.who()
+    os.makedirs(DEST, exist_ok=True)
+    clean_old()
+    ensure_daemon()
+    res = call("/clip-request", {"user": user, "dest": DEST})
+    err = res.get("error")
+    if err == "no-helper":
+        return say(pane, "Alt+V: the helper isn't running on your computer: press S in ftree to set it up", 7000)
+    if err == "old-helper":
+        return say(pane, "Alt+V: your computer's helper is too old: press S in ftree and run the install again", 7000)
+    if err:
+        return say(pane, f"Alt+V: {err}", 6000)
+    jid, t0, shown = res["id"], time.time(), 0
+    while time.time() - t0 < WAIT:
+        time.sleep(0.2)
+        j = call(f"/job?id={jid}")
+        st = j.get("state")
+        if st == "done" and j.get("files"):
+            p = os.path.join(DEST, j["files"][0])
+            paste(pane, p)
+            return say(pane, f"📋 pasted {os.path.basename(p)}", 2500)
+        if st in ("error", "cancelled") or j.get("error"):
+            msg = j.get("msg") or j.get("error") or st
+            if msg == "no-image":
+                msg = "no picture in your clipboard (copy a screenshot or an image first)"
+            elif msg.startswith("no-tool: "):
+                msg = msg[len("no-tool: "):]
+            return say(pane, f"Alt+V: {msg}", 6000)
+        if time.time() - shown > 1.5:  # display-message -d keeps it up until the next one
+            say(pane, "📋 getting the picture from your clipboard…" if st in ("waiting", "confirm")
+                else f"📋 uploading… {j.get('bytes', 0) // 1024} KB", 2000)
+            shown = time.time()
+    say(pane, "Alt+V: your computer didn't answer in time (is the ssh tunnel up?)", 6000)
+
+
+if __name__ == "__main__":
+    main()

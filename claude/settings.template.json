@@ -1,0 +1,31 @@
+{
+  "hooks": {
+    "Notification": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn notify", "timeout": 5 } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn ask", "timeout": 5 } ] }
+    ],
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn resume", "timeout": 5 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn stop", "timeout": 5 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn clear", "timeout": 5 } ] }
+    ]
+  },
+  "statusLine": { "type": "command", "command": "bash __CLAUDE_DIR__/statusline-command.sh" },
+  "enabledPlugins": { "usage-dock@local-mods": true },
+  "extraKnownMarketplaces": {
+    "local-mods": { "source": { "source": "directory", "path": "__MODS_DIR__" } }
+  },
+  "model": "opus",
+  "effortLevel": "medium",
+  "theme": "auto",
+  "autoCompactEnabled": true,
+  "switchModelsOnFlag": false,
+  "agentPushNotifEnabled": true
+}

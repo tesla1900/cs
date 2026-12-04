@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""cs-pick — "who are you?" picker for cs. Type to narrow the list, Up/Down/Tab, Enter picks.
+
+usage: cs-pick NAMES_FILE   -> prints the chosen (or newly typed) name on stdout, exit 1 on Esc/Ctrl+C
+"""
+import os, re, sys, termios, tty
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
+import vibe
+
+T = vibe.theme(vibe.DEFAULT_THEME)  # nobody is known yet at this point, so the default look
+PINK, DIMC, SELC = vibe.fgc(T["pink"]), vibe.fgc(T["dim"]), vibe.fgc(T["pink"]) + vibe.bgc(T["line"]) + "\x1b[1m"
+
+PROMPT = 'cs: who are you? '
+MAXROWS = 8
+VALID = re.compile(r'[A-Za-z0-9_.-]')
+
+path = sys.argv[1]
+try:
+    names = [l.strip() for l in open(path) if l.strip()]
+except FileNotFoundError:
+    names = []
+
+term = open('/dev/tty', 'r+b', buffering=0)
+fd = term.fileno()
+def out(s): term.write(s.encode())
+
+typed, sel = '', 0
+
+def options():
+    t = typed.lower()
+    pre = [n for n in names if n.lower().startswith(t)]
+    sub = [n for n in names if t in n.lower() and n not in pre]
+    opts = [(n, n) for n in pre + sub]
+    if typed and typed.lower() not in (n.lower() for n in names):
+        opts.append((typed, f"+ add new name '{typed}'"))
+    return opts
+
+def draw(opts):
+    out('\r\x1b[J' + PINK + PROMPT + '\x1b[0m' + typed)
+    shown = opts[:MAXROWS]
+    for i, (_, label) in enumerate(shown):
+        out('\r\n  ' + (SELC if i == sel else '') + f' {label} \x1b[0m')
+    if not shown:
+        out('\r\n  ' + DIMC + '(type your name)\x1b[0m')
+    if len(opts) > MAXROWS:
+        out(f'{DIMC}  … {len(opts) - MAXROWS} more\x1b[0m')
+    out(f'\x1b[{max(len(shown), 1)}A\r')
+    col = len(PROMPT) + len(typed)
+    if col:
+        out(f'\x1b[{col}C')
+
+old = termios.tcgetattr(fd)
+choice = None
+try:
+    tty.setraw(fd)
+    while True:
+        opts = options()
+        sel = min(sel, max(min(len(opts), MAXROWS) - 1, 0))
+        draw(opts)
+        buf = os.read(fd, 64).decode(errors='ignore')
+        # split pasted/fast input into keys; keep arrow escape sequences whole
+        keys = re.findall(r'\x1b[\[O][A-D]|\x1b|.', buf, re.S)
+        done = False
+        for key in keys:
+            opts = options()
+            sel = min(sel, max(min(len(opts), MAXROWS) - 1, 0))
+            if key in ('\x03', '\x04', '\x1b'):          # Ctrl+C, Ctrl+D, Esc
+                done = True
+            elif key in ('\r', '\n'):
+                if opts:
+                    choice, done = opts[sel][0], True
+            elif key in ('\x1b[A', '\x1bOA'):
+                sel = max(sel - 1, 0)
+            elif key in ('\x1b[B', '\x1bOB'):
+                sel = min(sel + 1, max(min(len(opts), MAXROWS) - 1, 0))
+            elif key == '\t':
+                if opts:
+                    typed, sel = opts[sel][0], 0
+            elif key in ('\x7f', '\x08'):
+                typed, sel = typed[:-1], 0
+            elif key == '\x15':                         # Ctrl+U
+                typed, sel = '', 0
+            elif VALID.match(key):
+                typed, sel = typed + key, 0
+            if done:
+                break
+        if done:
+            break
+finally:
+    out('\r\x1b[J')
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+if choice is None:
+    sys.exit(1)
+print(choice)

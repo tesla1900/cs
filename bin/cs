@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# cs — Claude sessions: one tmux window (file tree | claude) per session, working directly in your folder.
+# Every person gets their own tmux session (claude-<name>), so people never share focus, size or panes.
+#
+#   cs                    new session in the current folder (named after it)
+#   cs new [name] [dir]   open tree | claude in dir (default: current dir)
+#   cs ls [--all]         list your open sessions (--all: everyone's)
+#   cs go [who]           attach to your tmux session (after reconnecting)
+#   cs done [name]        close a session (no name = the one you are in)
+#   cs mode [noob|pro]    noob = [+ claude] [✕ claude] buttons top right (default); pro = keys only. No arg = show
+#   cs vibe [...]         look & motion: theme (dusk / arcade), motion (on / calm / off), idle scene — Alt+T in tmux
+#                         cs vibe set theme arcade · cs vibe set motion calm · cs vibe set idle 10|off · cs vibe splash
+#
+# Outside tmux, cs asks who you are (type to filter the list); set CS_USER=<name> to skip the question.
+# Local mode (install.sh --local, your own laptop): no question, you are always claude-<your login name>.
+set -euo pipefail
+
+USERS_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/cs/users
+LOCAL=0; [[ "${CS_LOCAL:-}" == 1 || -e "${XDG_CONFIG_HOME:-$HOME/.config}/cs/local" ]] && LOCAL=1
+
+die() { echo "cs: $*" >&2; exit 1; }
+
+# Put a name at the top of the remembered list (most recent first).
+remember() {
+  mkdir -p "$(dirname "$USERS_FILE")"
+  { echo "$1"; grep -vxiF -- "$1" "$USERS_FILE" 2>/dev/null || true; } > "$USERS_FILE.tmp"
+  mv "$USERS_FILE.tmp" "$USERS_FILE"
+}
+
+# Which tmux session is "yours": the one you are in, else CS_SESSION, else claude-<who>.
+resolve_session() {
+  if [[ -n "${TMUX:-}" ]]; then SESSION=$(tmux display -p '#S'); return; fi
+  if [[ -n "${CS_SESSION:-}" ]]; then SESSION=$CS_SESSION; return; fi
+  local who=${1:-${CS_USER:-}}
+  if [[ -z "$who" && $LOCAL == 1 ]]; then who=$(id -un | tr -c 'A-Za-z0-9_.\n-' '-'); fi
+  [[ -n "$who" ]] || who=$(cs-pick "$USERS_FILE") || die "cancelled"
+  [[ "$who" =~ ^[A-Za-z0-9_.-]+$ ]] || die "bad name '$who' (letters, digits, _ . - only)"
+  remember "$who"
+  SESSION=claude-$who
+}
+
+ensure_session() {
+  tmux has-session -t "=$SESSION" 2>/dev/null || tmux new-session -d -s "$SESSION" -n home -c "$HOME"
+}
+
+# First time for this person: pick a look (dusk / arcade). Always: push their theme into the tmux session.
+vibe_ready() { "$HOME/.local/bin/cs-vibe" ensure "$SESSION" || true; }
+# ~1 s pixel intro before attaching (only when motion is on; any key skips it)
+vibe_intro() { "$HOME/.local/bin/cs-vibe" intro --session "$SESSION" || true; }
+
+cmd=${1:-new}; shift || true
+case "$cmd" in
+  new)
+    dir=$(cd "${2:-.}" && pwd) || die "no such dir: ${2:-.}"
+    name=${1:-$(basename "$dir")}
+    resolve_session; ensure_session; vibe_ready
+    base=$name; n=2  # second session in the same folder gets name-2, name-3, ...
+    while tmux list-windows -t "=$SESSION" -F '#W' | grep -qxF -- "$name"; do name=$base-$((n++)); done
+    win=$(tmux new-window -d -P -F '#{window_id}' -t "=$SESSION:" -n "$name" -c "$dir" "ftree; exec \$SHELL")
+    tmux split-window -t "$win" -h -l 62% -c "$dir" "claude; exec \$SHELL"
+    if [[ -n "${TMUX:-}" ]]; then tmux select-window -t "$win"
+    else vibe_intro; tmux select-window -t "$win" \; attach -t "=$SESSION"; fi
+    ;;
+  ls)
+    if [[ "${1:-}" == --all ]]; then
+      tmux list-sessions -F '#S' 2>/dev/null | grep -E '^claude(-|$)' | while read -r s; do
+        echo "[$s]"; tmux list-windows -t "=$s" -F '  #I  #W  #{pane_current_path}'
+      done
+    else
+      resolve_session
+      tmux list-windows -t "=$SESSION" -F '#I  #W  #{pane_current_path}' 2>/dev/null || echo "(no sessions)"
+    fi
+    ;;
+  go|attach)
+    [[ -z "${TMUX:-}" ]] || die "already inside tmux (session '$(tmux display -p '#S')')"
+    # "cs go claude" reattaches the old shared session as-is
+    if [[ "${1:-}" == claude ]] && tmux has-session -t "=claude" 2>/dev/null; then SESSION=claude
+    else resolve_session "${1:-}"; fi
+    ensure_session; vibe_ready; vibe_intro
+    tmux attach -t "=$SESSION"
+    ;;
+  vibe)
+    resolve_session; ensure_session
+    exec "$HOME/.local/bin/cs-vibe" "${1:-menu}" "${@:2}" --session "$SESSION"
+    ;;
+  mode)
+    resolve_session; ensure_session
+    if [[ -z "${1:-}" ]]; then exec "$HOME/.local/bin/cs-vibe" get level --session "$SESSION"; fi
+    exec "$HOME/.local/bin/cs-vibe" set level "$1" --session "$SESSION"
+    ;;
+  done|rm)
+    if [[ -n "${1:-}" ]]; then
+      resolve_session
+      tmux kill-window -t "=$SESSION:=$1" 2>/dev/null || die "no open session '$1' in $SESSION"
+    else
+      [[ -n "${TMUX:-}" ]] || die "usage: cs done <name>"
+      tmux kill-window
+    fi
+    ;;
+  *)
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac

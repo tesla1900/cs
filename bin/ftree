@@ -1,0 +1,1431 @@
+#!/usr/bin/python3
+"""ftree — VS Code-style file tree for a tmux side pane.
+# NOTE: when adding or changing a key below, also add it to ~/.config/cs/keys.txt (Alt+/ and ? cheat sheet).
+
+  ↑/↓ j/k move    → l expand    ← h collapse / go to parent
+  Enter/click     folder: expand/collapse   file: open in vim popup (type to edit, q closes, asks to save)
+                  Markdown / HTML: rendered preview popup (ftree-render; q closes)
+                  Word / Excel / PowerPoint / OpenDocument / PDF: text view (ftree-docs; sheets as a grid, ←/→ scroll)
+                  log (*.log, *.out, files in logs/, anything still growing): live viewer (ftree-log), follows new
+                  lines; scroll up = paused, back to the bottom / G = following again
+                  picture: image preview (ftree-image): sharp in kitty / ghostty, coloured blocks elsewhere
+                  audio file (wav, mp3, flac, ...): play it in the browser player tab (see ftree-audio -h)
+  e  open the source in vim (for Markdown / HTML too)
+  b  show the real thing in the browser tab: HTML page, picture, PDF, Word / Excel / PowerPoint (as HTML)
+  D  download file / folder (as .zip) to your computer: straight into Downloads with the helper (S),
+     else through the browser tab (same 8790 tunnel). D also works inside the previews (vim: until you edit).
+  drop files / folders from your computer onto ftree, then click the folder (or Enter on it, Esc cancels):
+     the helper uploads them after you confirm there. Or drop them onto the browser tab: they go into
+     the folder selected here.
+  u / U  (or the ⬆ files / ⬆ folder buttons at the top) upload into the selected folder: a file / folder picker
+     opens on your computer (needs the helper)
+  x  (or ✕ cancel at the top, while an upload runs) stop the upload started here; what it already sent is removed
+  S  set up the helper on your computer (one-line install for Linux / macOS / Windows)
+  Local mode (cs installed on your laptop, install.sh --local): b opens the file in your own app, D shows it in
+     Finder / the file manager, dropping files onto a folder COPIES them there, audio opens the player tab
+     itself; no helper, no tunnel, no u / U / S.
+  drag a file / folder with the mouse onto another folder: moves it there after Enter (Esc cancels); z undoes
+     the last move. Never overwrites. Folders listed in ~/.config/ftree/locked-folders need
+     "confirm" typed first.
+  p  play/pause the browser player    .  hide/show dotfiles    i  icons on/off    r  refresh    Ctrl+L  redraw    q  quit
+Auto-refreshes every 5s, so files Claude creates show up on their own.
+Git colours as in VS Code: M modified (orange) · U untracked / A added / R renamed (green)
+D deleted · ! conflict (red) · ignored = grey · folders get the colour + ● of what's inside.
+"""
+import curses, errno, json, os, re, shutil, subprocess, shlex, sys, threading, time, urllib.parse, urllib.request
+# resolve git once: a bare "git" makes exec walk the whole PATH and snoopy logs every miss to auth.log
+GIT_BIN = shutil.which("git") or "git"
+import importlib.machinery, importlib.util
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
+try:
+    import vibe  # shared look: palette + the person's theme / motion settings (cs-vibe, Alt+T)
+except ImportError:
+    vibe = None
+
+# the browser audio player lives next to this script; ftree starts it on first use
+AUDIO_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-audio")
+try:
+    _spec = importlib.util.spec_from_loader("ftree_audio", importlib.machinery.SourceFileLoader("ftree_audio", AUDIO_BIN))
+    audio = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(audio)
+except (OSError, SyntaxError, ImportError):
+    audio = None
+# local mode (install.sh --local, on your own laptop): no tunnel / helper; b, D and drops use this computer directly
+LOCAL = bool(audio and audio.LOCAL) or os.environ.get("CS_LOCAL") == "1" \
+    or os.path.exists(os.path.expanduser("~/.config/cs/local"))
+
+HIDE = {".git", "__pycache__", ".mypy_cache", ".pytest_cache", ".DS_Store", ".venv", "node_modules"}
+
+# colours: semantic slot -> palette key of the person's theme (see ~/.local/lib/cs/vibe.py); init_colors()
+# turns them into xterm-256 numbers. Git badges keep VS Code's meaning (modified / new / deleted / conflict).
+SLOT = {"dir": "blue", "file": "fg", "dim": "dim", "sel": "line", "head": "pink", "guide": "line",
+        "link": "cyan", "broken": "red", "thumb": "dim", "track": "panel"}
+FALLBACK_256 = {"blue": 111, "fg": 252, "dim": 243, "line": 237, "pink": 183, "cyan": 80, "red": 167, "panel": 236,
+                "amber": 180, "mint": 114, "violet": 140, "orange": 209}
+GIT = {"C": ("!", "red"), "M": ("M", "amber"), "D": ("D", "red"), "R": ("R", "mint"), "A": ("A", "mint"),
+       "U": ("U", "mint"), "I": ("", "dim")}
+GIT_PAIR = {k: 40 + i for i, k in enumerate(GIT)}
+DIR_RANK = {"C": 4, "M": 3, "D": 3, "R": 2, "A": 1, "U": 1}  # what a folder shows: worst change inside
+EXT = {  # ext: (icon, palette key)
+    "py": ("", "cyan"), "js": ("", "amber"), "mjs": ("", "amber"), "ts": ("", "blue"),
+    "tsx": ("", "cyan"), "jsx": ("", "cyan"), "json": ("", "amber"), "md": ("", "violet"),
+    "html": ("", "orange"), "css": ("", "blue"), "scss": ("", "pink"), "sh": ("", "mint"),
+    "zsh": ("", "mint"), "bash": ("", "mint"), "yml": ("", "violet"), "yaml": ("", "violet"),
+    "toml": ("", "orange"), "ini": ("", "dim"), "env": ("", "amber"), "txt": ("", "fg"),
+    "go": ("", "cyan"), "rs": ("", "orange"), "java": ("", "red"), "c": ("", "blue"),
+    "cpp": ("", "blue"), "h": ("", "violet"), "sql": ("", "amber"), "lock": ("", "dim"),
+    "csv": ("", "mint"), "xlsx": ("", "mint"), "pdf": ("", "red"), "png": ("", "violet"),
+    "jpg": ("", "violet"), "svg": ("", "pink"), "mp3": ("", "violet"), "wav": ("", "violet"),
+    "flac": ("", "violet"), "ogg": ("", "violet"), "opus": ("", "violet"), "m4a": ("", "violet"), "aac": ("", "violet"),
+    "log": ("", "dim"), "dockerfile": ("", "blue"), "vue": ("", "mint"),
+}
+NAMES = {"Dockerfile": "dockerfile", "Makefile": "sh", ".gitignore": "ini", ".env": "env"}
+
+
+class Tree:
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        self.open = {self.root}
+        self.hidden = True
+        self.icons = os.environ.get("FTREE_ICONS", "1") != "0"
+        self.gitdata = ({}, {}, {})
+        self.git_kick = threading.Event()
+        self.rows = []
+        self.sel = 0
+        self.top = 0
+        self.dragging = False
+        self.flash = ("", 0.0)  # (message, until): shown in the header line for a moment
+        self.drop = None  # local paths dropped onto ftree, waiting for the user to pick the folder
+        self.pasted = ""
+        self.jobs = 0     # downloads / uploads being followed (redraw faster meanwhile)
+        self.uploads = []  # ids of uploads started here and still running: ✕ cancel / x stops them
+        self.reveal = None  # folder to expand once an upload into it is done
+        self.target = None  # folder sent to the browser tab's drop zone
+        self.target_kick = threading.Event()
+        self.buttons = []  # header buttons: (x from, x to, action)
+        self.press = None   # (row, path) the mouse went down on: a click on release, a drag if it moves off it
+        self.mdrag = None   # dragging a file / folder to move it: {"src", "my", "hover", "since"}
+        self.confirm = None  # move waiting for Enter (or "confirm" typed): {"src", "dest", "locked", "typed"}
+        self.undo = []      # moves done here, newest last: (now at, was at)
+        self.scanning = False  # git scan running: the header sprite plays
+
+    def tick(self):
+        busy = self.jobs or self.drop or self.confirm or self.flash[1] > time.time()  # header message: keep it live
+        return 150 if self.mdrag else 200 if self.working() and THEME_STAMP[1] == "on" else 400 if busy else 5000
+
+    def working(self):
+        """Something is going on (git scan, upload, download): the header sprite plays while it does."""
+        return bool(self.scanning or self.jobs or self.uploads)
+
+    def children(self, d):
+        try:
+            with os.scandir(d) as it:
+                ents = [e for e in it if self.hidden or (e.name not in HIDE and not e.name.startswith("."))
+                        or e.name in (".env", ".gitignore", ".claude")]
+        except OSError:
+            return []
+        return sorted(ents, key=lambda e: (not e.is_dir(follow_symlinks=True), e.name.lower()))
+
+    # ---- git: scanned in a background thread so scrolling never waits on git ----
+    def git_status(self):
+        self.git_kick.set()
+
+    def git_worker(self):
+        while True:
+            t0 = time.time()
+            self.scanning = True
+            try:
+                self.gitdata = self.scan_repos()
+            except Exception:
+                pass
+            self.scanning = False
+            # big repos: back off so git never eats the machine
+            self.git_kick.wait(max(20.0, 8 * (time.time() - t0)))
+            self.git_kick.clear()
+
+    def repos(self):
+        tops = set()
+        try:
+            top = subprocess.run([GIT_BIN, "-C", self.root, "rev-parse", "--show-toplevel"],
+                                 capture_output=True, text=True, timeout=2).stdout.strip()
+            if top:
+                tops.add(top)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for path, _, isdir, _ in list(self.rows):  # repos visible in the tree
+            if isdir and os.path.exists(os.path.join(path, ".git")):
+                tops.add(path)
+        return tops
+
+    def scan_repos(self):
+        files, dirs, under = {}, {}, {}  # path->state, folder->state, "dir/" untracked/ignored->state
+        for top in self.repos():
+            try:
+                out = subprocess.run([GIT_BIN, "--no-optional-locks", "-C", top, "status", "--porcelain=v1",
+                                      "-z", "--ignored", "-unormal"],
+                                     capture_output=True, timeout=5).stdout.decode(errors="replace")
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            parts = out.split("\0")
+            i = 0
+            while i < len(parts):
+                e = parts[i]; i += 1
+                if len(e) < 4:
+                    continue
+                xy, rel = e[:2], e[3:]
+                if xy[0] in "RC":
+                    i += 1  # rename/copy: next field is the old path
+                if xy == "!!":
+                    st = "I"
+                elif xy == "??":
+                    st = "U"
+                elif xy in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"):
+                    st = "C"
+                elif "R" in xy:
+                    st = "R"
+                elif "D" in xy:
+                    st = "D"
+                elif xy[0] == "A":
+                    st = "A"
+                else:
+                    st = "M"
+                path = os.path.join(top, rel.rstrip("/"))
+                if rel.endswith("/"):
+                    under[path] = st
+                    files[path] = st
+                else:
+                    files[path] = st
+                if st == "I":
+                    continue
+                st = "M" if st == "D" else st  # a folder with deletions is "modified", as in VS Code
+                p = path
+                while (p := os.path.dirname(p)) and len(p) >= len(top):
+                    if DIR_RANK.get(dirs.get(p), 0) >= DIR_RANK[st]:
+                        break
+                    dirs[p] = st
+                    if p == top:
+                        break
+        return files, dirs, under
+
+    def state(self, path, isdir):
+        files, dirs, under = self.gitdata
+        st = files.get(path)
+        if st and not (isdir and path not in under):
+            return st
+        if isdir and path in dirs:
+            return dirs[path]
+        p = path
+        for _ in range(64):  # inside an untracked / ignored folder?
+            p = os.path.dirname(p)
+            if p in under:
+                return under[p]
+            if p in ("/", ""):
+                break
+        return None
+
+    def build(self):
+        cur = self.rows[self.sel][0] if self.rows else None
+        self.rows = []
+
+        def walk(d, depth, guides):
+            kids = self.children(d)
+            for i, e in enumerate(kids):
+                last = i == len(kids) - 1
+                isdir = e.is_dir(follow_symlinks=True)
+                self.rows.append((e.path, depth, isdir, guides))
+                if isdir and e.path in self.open:
+                    walk(e.path, depth + 1, guides + (not last,))
+
+        walk(self.root, 0, ())
+        if cur:
+            for i, r in enumerate(self.rows):
+                if r[0] == cur:
+                    self.sel = i
+                    break
+        self.sel = max(0, min(self.sel, len(self.rows) - 1))
+
+
+def style(n, attr=0):
+    return curses.color_pair(n) | attr
+
+
+def put(scr, y, x, txt, n, attr):
+    # curses raises when writing into the bottom-right cell or past a just-shrunk edge; skip instead
+    try:
+        scr.addnstr(y, x, txt, n, attr)
+    except curses.error:
+        pass
+
+
+def fit(w, *options):
+    """The longest wording that fits the pane (ftree panes are narrow), else the shortest."""
+    return next((o for o in options if len(o) <= w - 1), options[-1])
+
+
+def draw(scr, t):
+    h, w = scr.getmaxyx()
+    scr.erase()
+    if w < 4 or h < 2:
+        scr.refresh(); return
+    name = os.path.basename(t.root) or t.root
+    folder_icon = "\uf07c " if t.icons else ""
+    put(scr, 0, 0, f" {folder_icon}{name.upper()}".ljust(w), w, style(5, curses.A_BOLD))
+    # upload buttons, right-aligned in the header (u / U); messages use the space left of them
+    if LOCAL:  # nothing to upload from: you are on that computer
+        labels = []
+    elif t.uploads:  # an upload is running: the buttons give way to cancel
+        labels = [(" ✕ cancel ", "cancel")] if w >= 24 else [(" ✕ ", "cancel")]
+    else:
+        labels = [(" ⬆ files ", "files"), (" ⬆ folder ", "folder")] if w >= 48 else [(" ⬆ ", "files")] if w >= 24 else []
+    bx = w - 1 - sum(len(l) + 1 for l, _ in labels)
+    msg, until = t.flash
+    if msg and time.time() < until:
+        put(scr, 0, 0, f" {msg}".ljust(bx), bx, style(10, curses.A_BOLD))
+    elif t.working() and not (t.mdrag or t.confirm or t.drop):
+        sprite(scr, 3 + len(name) + (2 if t.icons else 0), bx)
+    t.buttons, x = [], bx
+    for label, action in labels:
+        put(scr, 0, x, label, w - x, style(11, curses.A_BOLD | curses.A_REVERSE) if action == "cancel"
+            else style(SEL_OF[0], curses.A_BOLD))
+        t.buttons.append((x, x + len(label), action))
+        x += len(label) + 1
+    if t.mdrag or t.confirm:
+        t.buttons = []
+        if t.mdrag:
+            src = os.path.basename(t.mdrag["src"])
+            tgt = os.path.basename(drop_target(t)) or drop_target(t)
+            banner = fit(w, f" ↪ {src}  → {tgt}/  · release to move · Esc cancels",
+                         f" ↪ {src} → {tgt}/ · release", f" ↪ → {tgt}/")
+        else:
+            c = t.confirm
+            src, dest = os.path.basename(c["src"]), os.path.basename(c["dest"]) or c["dest"]
+            if c["locked"]:
+                lk, typed = os.path.basename(c["locked"]), c["typed"]
+                no = c.get("wrong") and not typed
+                banner = fit(w, f" ⚠ {lk} is protected: type confirm + Enter to move {src} → {dest}/ · Esc cancels"
+                                f"   > {typed}_" + ("   (that's not confirm)" if no else ""),
+                             f" ⚠ {lk} protected · type confirm ⏎{' (not that)' if no else ''} > {typed}_",
+                             f" ⚠ type confirm{' ✗' if no else ''} > {typed}_")
+            else:
+                banner = fit(w, f" ↪ Move {src} → {dest}/ ?   Enter = move · Esc = cancel",
+                             f" ↪ {src} → {dest}/ ? ⏎ · Esc", f" ↪ → {dest}/ ? ⏎ / Esc")
+        put(scr, 0, 0, banner.ljust(w), w, style(11 if t.confirm and t.confirm["locked"] else 10,
+                                                 curses.A_BOLD | curses.A_REVERSE))
+    if t.drop:
+        t.buttons = []
+        names = ", ".join(os.path.basename(p.rstrip("/\\")) or p for p in t.drop[:3]) + (" …" if len(t.drop) > 3 else "")
+        tgt = drop_target(t)
+        tn = os.path.basename(tgt) or tgt
+        banner = fit(w, f" ⬆ {names}  → click a folder · Enter = {tn}/ · Esc cancels",
+                     f" ⬆ {len(t.drop)} item(s) → click a folder · Esc", f" ⬆ → click folder / ⏎ {tn}/")
+        put(scr, 0, 0, banner.ljust(w), w, style(10, curses.A_BOLD | curses.A_REVERSE))
+    if not t.rows:
+        put(scr, 1, 1, "(empty folder)", w - 1, style(3))
+    view = h - 1
+    t.top = min(t.top, t.sel)
+    t.top = max(t.top, t.sel - view + 1)
+    t.top = max(0, min(t.top, len(t.rows) - view))  # no empty space below the list after a resize
+    for y, (path, depth, isdir, guides) in enumerate(t.rows[t.top:t.top + view], start=1):
+        sel = t.top + y - 1 == t.sel
+        fname = os.path.basename(path)
+        gst = t.state(path, isdir)
+        if isdir:
+            arrow = "\u25be " if path in t.open else "\u25b8 "
+            icon, icol = ("\uf07c " if path in t.open else "\uf07b "), 1
+        else:
+            arrow = "  "
+            key = NAMES.get(fname, fname.rsplit(".", 1)[-1].lower() if "." in fname else "")
+            ic, c = EXT.get(key, ("\uf15b", None))
+            icon, icol = ic + " ", EXT_PAIRS.get(c, 2)
+        if not t.icons:
+            icon = ""
+        hidden = fname.startswith(".") or fname in HIDE
+        ncol = GIT_PAIR[gst] if gst else 3 if hidden else 1 if isdir else 2
+        link = ""
+        if os.path.islink(path):  # symlink: link icon + dim "→ target", red if the target is gone
+            try:
+                link = "  \u2192 " + os.readlink(path)
+            except OSError:
+                link = "  \u2192 ?"
+            if t.icons:
+                icon, icol = ("\uf482 " if isdir else "\uf481 "), 10
+            if not os.path.exists(path):
+                ncol, link = 11, link + "  (missing)"
+        segs = [(" " + "".join("\u2502 " if g else "  " for g in guides), 8, 0),
+                (arrow, 3, 0), (icon, icol, 0), (fname, ncol, curses.A_BOLD if isdir or sel else 0),
+                (link, 3, 0)]
+        if sel:
+            put(scr, y, 0, " " * w, w, style(SEL_OF[0]))
+        x = 0
+        for txt, pair, attr in segs:
+            if x >= w - 2:
+                break
+            put(scr, y, x, txt, w - 2 - x, style(SEL_OF[pair] if sel else pair, attr))
+            x += len(txt)
+        badge = ("\u25cf" if isdir else GIT[gst][0]) if gst and gst != "I" else ""
+        if badge:
+            put(scr, y, w - 2, badge, 1, style(SEL_OF[GIT_PAIR[gst]] if sel else GIT_PAIR[gst], curses.A_BOLD))
+    draw_scrollbar(scr, t, h, w)
+    scr.noutrefresh()
+    curses.doupdate()
+
+
+SCAN = 7  # width of the pixel scanner in the header
+
+
+def sprite(scr, x, limit):
+    """Arcade scanner: a bright block bouncing through a trail while ftree works (calm mode: a still bar)."""
+    if x + SCAN + 1 > limit:
+        return
+    if THEME_STAMP[1] == "on":
+        p = int(time.time() * 9) % (2 * SCAN - 2)
+        pos = p if p < SCAN else 2 * SCAN - 2 - p
+        cells = [(("█", 5, curses.A_BOLD), ("▓", 10, 0), ("▒", 10, 0))[min(abs(i - pos), 3)] if abs(i - pos) < 3
+                 else ("░", 8, 0) for i in range(SCAN)]
+    else:
+        cells = [("▒", 8, 0)] * SCAN
+    for i, (ch, pair, attr) in enumerate(cells):
+        put(scr, 0, x + i, ch, 1, style(pair, attr))
+
+
+def scrollbar(t, view):
+    """(thumb start row, thumb length) within the list area, or None if everything fits."""
+    n = len(t.rows)
+    if n <= view or view < 2:
+        return None
+    size = max(1, round(view * view / n))
+    return round(t.top * (view - size) / (n - view)), size
+
+
+def draw_scrollbar(scr, t, h, w):
+    bar = scrollbar(t, h - 1)
+    if not bar:
+        return
+    start, size = bar
+    for i in range(h - 1):
+        thumb = start <= i < start + size
+        ch, attr = ("\u2590", style(12)) if thumb else ("\u2595", style(13))
+        try:
+            scr.addstr(i + 1, w - 1, ch, attr)
+        except curses.error:  # bottom-right cell: curses can only insert there
+            try:
+                scr.insstr(i + 1, w - 1, ch, attr)
+            except curses.error:
+                pass
+
+
+def scroll_to(t, my, view):
+    """Mouse on the scrollbar at screen row my: jump so the list follows the pointer."""
+    n = len(t.rows)
+    frac = min(max((my - 1) / max(view - 1, 1), 0.0), 1.0)
+    t.top = round(frac * (n - view))
+    t.sel = min(max(t.sel, t.top), t.top + view - 1)
+
+
+EXT_PAIRS, SEL_OF = {}, {}
+THEME_STAMP = [None, "on"]  # prefs file mtime we last drew with, and the motion mode (on / calm / off)
+
+
+def init_colors():
+    curses.start_color()
+    curses.use_default_colors()
+    full = curses.COLORS >= 256
+    th = vibe.my_theme() if vibe else None
+    n = (lambda key: vibe.to256(th[key])) if vibe else (lambda key: FALLBACK_256[key])
+    c = {slot: n(key) for slot, key in SLOT.items()}
+    base = ({1: c["dir"], 2: c["file"], 3: c["dim"], 5: c["head"], 8: c["guide"],
+             10: c["link"], 11: c["broken"], 12: c["thumb"], 13: c["track"]} if full
+            else {1: 4, 2: 7, 3: 7, 5: 5, 8: 7, 10: 6, 11: 1, 12: 7, 13: 0})
+    eight = {"C": 1, "M": 3, "D": 1, "R": 2, "A": 2, "U": 2, "I": 7}
+    base.update({GIT_PAIR[k]: (n(col) if full else eight[k]) for k, (_, col) in GIT.items()})
+    selbg = c["sel"] if full else 4
+    fgs = {0: c["file"] if full else 7, **base}
+    for k, fg in base.items():
+        curses.init_pair(k, fg, -1)
+    EXT_PAIRS.clear()
+    nxt = 60
+    for _, col in EXT.values():
+        if col not in EXT_PAIRS:
+            curses.init_pair(nxt, n(col) if full else 6, -1)
+            EXT_PAIRS[col], fgs[nxt] = nxt, n(col) if full else 6
+            nxt += 1
+    for p, fg in fgs.items():  # same colours on the highlight background
+        curses.init_pair(nxt, fg, selbg)
+        SEL_OF[p] = nxt
+        nxt += 1
+    THEME_STAMP[:] = [vibe.prefs_mtime(me()) if vibe else None,
+                      vibe.load_prefs(me())["mode"] if vibe else "off"]
+
+
+def theme_check(scr):
+    """Someone changed theme / motion (Alt+T, cs vibe): pick it up without restarting ftree."""
+    if vibe and vibe.prefs_mtime(me()) != THEME_STAMP[0]:
+        init_colors()
+        scr.clearok(True)
+
+
+PREVIEW_VIM = os.path.expanduser("~/.config/ftree/preview.vim")
+# D inside the less previews: same as D in ftree (ftree-audio --fetch), result in tmux's message line
+LESSKEY = os.path.expanduser("~/.cache/ftree/less-download.lesskey")
+LESSKEY_SRC = '#command\nD noaction !"$FTREE_PY" "$FTREE_AUDIO" --fetch "$FTREE_FILE" >/dev/null 2>&1\\r\\r\n'
+_me = None
+
+
+def me():
+    """This person (cs tmux session claude-<name>): downloads / uploads go to their own computer."""
+    global _me
+    if _me is None:
+        _me = audio.who() if audio else ""
+    return _me
+
+
+def pane_tty():
+    try:
+        return os.ttyname(sys.stdout.fileno())
+    except OSError:
+        return ""
+
+
+def preview_env(path):
+    # FTREE_PANE_TTY: ftree-image sends kitty pictures through this pane (tmux drops passthrough from popups)
+    return {"FTREE_FILE": path, "FTREE_USER": me(), "FTREE_PY": sys.executable, "FTREE_AUDIO": AUDIO_BIN,
+            "FTREE_PANE_TTY": pane_tty()}
+
+
+def write_lesskey():
+    try:
+        with open(LESSKEY) as f:
+            if f.read() == LESSKEY_SRC:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(LESSKEY), exist_ok=True)
+    with open(LESSKEY, "w") as f:
+        f.write(LESSKEY_SRC)
+RENDER_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-render")
+RENDER_EXT = {"md", "markdown", "mdown", "mkd", "mdx", "html", "htm", "xhtml"}  # as in ftree-render
+HTML_EXT = {"html", "htm", "xhtml"}
+IMAGE_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-image")
+DOCS_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-docs")
+IMAGE_EXT = {"png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff", "ico", "avif", "svg", "apng"}  # as in ftree-image
+OFFICE_EXT = {"docx", "docm", "dotx", "dotm", "odt", "xlsx", "xlsm", "xltx", "ods", "pptx", "pptm", "ppsx", "potx", "odp"}  # ftree-docs
+WIDE_EXT = {"xlsx", "xlsm", "xltx", "ods", "pdf"}  # wider than the popup: less -S, ←/→ scroll
+BROWSER_EXT = HTML_EXT | IMAGE_EXT | {"pdf"}  # b shows these files as they are
+
+
+def ext(path):
+    name = os.path.basename(path)
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def is_binary(path):
+    try:
+        with open(path, "rb") as f:
+            return b"\0" in f.read(8192)
+    except OSError:
+        return True
+
+
+def edit_file(scr, path):
+    """Open in vim: reads like a preview, typing edits it, q asks to save if anything changed."""
+    name = os.path.basename(path)
+    if is_binary(path) or os.path.getsize(path) > 20_000_000:
+        cmd = (f"file -b {shlex.quote(path)} | less --mouse --wheel-lines=3 --lesskey-src={shlex.quote(LESSKEY)}"
+               f" -P' {name}  ·  binary/large file  ·  D download  ·  q to close'")
+    else:
+        cmd = f"vim --cmd 'source {PREVIEW_VIM}' {shlex.quote(path)}"
+    run_popup(scr, cmd, name, env=preview_env(path))
+
+
+LOG_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ftree-log")
+LOG_EXT = {"log", "out", "err"}
+LOG_DIRS = {"log", "logs"}
+
+
+def is_log(path):
+    """Log files open in the live viewer (ftree-log): *.log / *.log.N / *.out / *.err, nohup.out, text files in a
+    logs/ or log/ folder, and any other text file that is still growing while you open it."""
+    name, e = os.path.basename(path), ext(path)
+    if e in LOG_EXT or re.search(r"\.log\.\d+$", name, re.I):
+        return True
+    if e in RENDER_EXT | IMAGE_EXT | OFFICE_EXT | {"pdf"} or is_binary(path):
+        return False
+    if os.path.basename(os.path.dirname(path)).lower() in LOG_DIRS:
+        return True
+    try:  # written to in the last few seconds: watch it a moment, growing = a log
+        st = os.stat(path)
+        if time.time() - st.st_mtime > 5:
+            return False
+        time.sleep(0.4)
+        return os.stat(path).st_size > st.st_size
+    except OSError:
+        return False
+
+
+def view_log(scr, path):
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(LOG_BIN)} {shlex.quote(path)}"
+    run_popup(scr, cmd, f"{os.path.basename(path)} · live", "92%", "92%", env=preview_env(path))
+
+
+def view_file(scr, path):
+    """Markdown / HTML / office files / PDF: rendered preview in less (e = source in vim); pictures: ftree-image;
+    anything else: edit_file."""
+    e, name = ext(path), os.path.basename(path)
+    if e in IMAGE_EXT:
+        cmd = f"{shlex.quote(sys.executable)} {shlex.quote(IMAGE_BIN)} {shlex.quote(path)}"
+        return run_popup(scr, cmd, name, "92%", "92%", env=preview_env(path))
+    if is_log(path):
+        return view_log(scr, path)
+    if e in OFFICE_EXT or e == "pdf":
+        if os.path.getsize(path) > 300_000_000:
+            return edit_file(scr, path)
+        hint, kind = "  ·  b in ftree = in the browser", "text view"
+    elif e not in RENDER_EXT or os.path.getsize(path) > 5_000_000 or is_binary(path):
+        return edit_file(scr, path)
+    else:
+        hint, kind = ("  ·  b = page in browser" if e in HTML_EXT else ""), "rendered  ·  e in ftree = source"
+    wide = "  ·  ←/→ scroll sideways" if e in WIDE_EXT else ""
+    prompt = f" {name}  ·  {kind}{hint}{wide}  ·  D download  ·  q to close"
+    prompt = prompt.replace("\\", "\\\\").replace("?", "\\?").replace("%", "\\%").replace(".", "\\.").replace(":", "\\:")
+    cmd = (f"{shlex.quote(sys.executable)} {shlex.quote(RENDER_BIN)} {shlex.quote(path)} 2>&1"
+           f" | less -R {'-S --shift=8 ' if wide else ''}--mouse --wheel-lines=3 --lesskey-src={shlex.quote(LESSKEY)}"
+           f" -P{shlex.quote(prompt)}")
+    run_popup(scr, cmd, name, env=preview_env(path))
+
+
+def run_popup(scr, cmd, title, width="88%", height="88%", env=None):
+    if os.environ.get("TMUX"):
+        envs = [a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")]
+        subprocess.run(["tmux", "display-popup", "-E", "-w", width, "-h", height, *envs,
+                        "-T", f" {title} ", "sh", "-c", cmd])
+    else:
+        curses.def_prog_mode(); curses.endwin()
+        subprocess.run(["sh", "-c", cmd], env={**os.environ, **(env or {})})
+        curses.reset_prog_mode(); scr.refresh()
+
+
+def older(running, ours):
+    """Restart the daemon only for a newer ftree-audio, so panes still on old code don't keep bouncing it."""
+    try:
+        return int(running) < int(ours)
+    except (TypeError, ValueError):
+        return running != ours
+
+
+def audio_call(route, body):
+    """POST to the player daemon, starting it (or restarting an older version) first if needed."""
+    base = f"http://{audio.HOST}:{audio.PORT}"
+    try:
+        with urllib.request.urlopen(base + "/status", timeout=1) as r:
+            st = json.load(r)
+    except (OSError, ValueError):
+        st = None
+    if st and st.get("app") == "ftree-audio" and older(st.get("version"), audio.VERSION):
+        try:
+            os.kill(int(st["pid"]), 15)
+            time.sleep(0.3)
+        except (OSError, ValueError, KeyError):
+            pass
+        st = None
+    if not st:
+        subprocess.Popen([sys.executable, AUDIO_BIN], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=open(os.path.expanduser("~/.cache/ftree-audio.log"), "a"),
+                         start_new_session=True)
+    req = urllib.request.Request(base + route, data=json.dumps(body).encode(),
+                                 headers={"X-Ftree-Token": audio.token(), "Content-Type": "application/json"})
+    for _ in range(30):  # a fresh daemon needs a moment to bind
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            return {"error": f"HTTP {e.code}"}
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    return {"error": f"player didn't start (see ~/.cache/ftree-audio.log)"}
+
+
+def play_audio(scr, t, path):
+    name = os.path.basename(path)
+    res = audio_call("/play", {"path": path})
+    if res.get("error"):
+        t.flash = (f"♫ {res['error']}", time.time() + 4)
+    elif res.get("tabs"):
+        t.flash = (f"▶ {name}  · playing in browser", time.time() + 3)
+    elif LOCAL and audio.os_open(audio.tab_url(me())):  # opens the player tab; it plays the file once loaded
+        t.flash = (f"▶ {name}  · opening the player in your browser", time.time() + 3)
+    else:  # no tab linked yet: show the link; the box closes itself once the browser connects
+        run_popup(scr, f"{shlex.quote(sys.executable)} {shlex.quote(AUDIO_BIN)} --connect {shlex.quote(name)}",
+                  "♫ audio player", "92", "26")
+        t.flash = (f"▶ {name}", time.time() + 3)
+
+
+def open_page(scr, t, path):
+    name = os.path.basename(path)
+    if not audio:
+        t.flash = ("✗ ftree-audio missing: no browser tab", time.time() + 4); return
+    if LOCAL:  # your own browser / Preview / Word / LibreOffice
+        t.flash = ((f"⧉ {name}  · opened", time.time() + 3) if audio.os_open(path)
+                   else ("✗ can't open it (open / xdg-open missing)", time.time() + 4))
+        return
+    if ext(path) in OFFICE_EXT:  # the browser gets the HTML version (pictures inline), cached per file version
+        r = subprocess.run([sys.executable, DOCS_BIN, path, "--page"], capture_output=True, text=True)
+        if r.returncode:
+            t.flash = (f"✗ {(r.stderr.strip().splitlines() or ['conversion failed'])[-1][:120]}", time.time() + 6); return
+        path = r.stdout.strip()
+    res = audio_call("/page", {"path": path})
+    if res.get("error"):
+        t.flash = (f"✗ {res['error']}", time.time() + 4)
+    elif res.get("tabs"):
+        t.flash = (f"⧉ {name}  · shown in browser", time.time() + 3)
+    else:
+        run_popup(scr, f"{shlex.quote(sys.executable)} {shlex.quote(AUDIO_BIN)} --connect {shlex.quote(name)} ⧉",
+                  "⧉ browser tab", "92", "26")
+        t.flash = (f"⧉ {name}", time.time() + 3)
+
+
+def download(scr, t, path, isdir):
+    if not audio:
+        t.flash = ("✗ ftree-audio missing: can't download", time.time() + 4); return
+    if LOCAL:  # already on this computer: select it in Finder / the file manager
+        t.flash = ((f"⬇ {os.path.basename(path.rstrip('/'))}  · shown in your file manager", time.time() + 3)
+                   if audio.os_open(path, reveal=True) else ("✗ no file manager (open / xdg-open missing)", time.time() + 4))
+        return
+    name = os.path.basename(path.rstrip("/")) + (".zip" if isdir else "")
+    res = audio_call("/fetch", {"path": path, "user": me()})
+    if res.get("error"):
+        t.flash = (f"✗ {res['error']}", time.time() + 4)
+    elif res.get("agents"):  # the helper on their computer saves it; follow it
+        t.flash = (f"⬇ {name}  · saving on your computer…", time.time() + 60)
+        threading.Thread(target=watch_job, args=(t, res["id"], name), daemon=True).start()
+    elif res.get("tabs"):
+        t.flash = (f"⬇ {name}  · downloading in browser", time.time() + 3)
+    else:  # no helper, no linked tab: direct link + how to set up the helper
+        run_popup(scr, f"{shlex.quote(sys.executable)} {shlex.quote(AUDIO_BIN)} --download "
+                       f"{shlex.quote(path)} {shlex.quote(me())}", "⬇ download", "104", "24")
+        t.flash = (f"⬇ {name}", time.time() + 3)
+
+
+def setup_helper(scr, t):
+    if not audio:
+        t.flash = ("✗ ftree-audio missing", time.time() + 4); return
+    if LOCAL:
+        t.flash = ("local mode: no helper needed (D shows the file, b opens it, drop files to copy them in)",
+                   time.time() + 6)
+        return
+    audio_call("/status-ping", {})  # make sure the daemon (which serves the installers) is up
+    run_popup(scr, f"{shlex.quote(sys.executable)} {shlex.quote(AUDIO_BIN)} --setup {shlex.quote(me())}",
+              "⬇⬆ helper for your computer", "112", "28")
+
+
+def daemon_get(route):
+    req = urllib.request.Request(f"http://{audio.HOST}:{audio.PORT}{route}", headers={"X-Ftree-Token": audio.token()})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {"error": f"HTTP {e.code}", "gone": e.code == 404}
+    except (OSError, ValueError):
+        return {}
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def watch_job(t, jid, label, dest=None):
+    """Follow a helper's download (label = file name) or upload (dest set) in the header line."""
+    t.jobs += 1
+    if dest is not None:
+        t.uploads.append(jid)
+    try:
+        start = time.time()
+        while time.time() - start < 12 * 3600:
+            time.sleep(0.4)
+            j = daemon_get(f"/job?id={jid}")
+            if j.get("gone"):
+                return
+            st, done = j.get("state"), False
+            if dest is None:  # download
+                if st == "done":
+                    msg, done = f"✓ {label}  → {j.get('msg', '')}", True
+                elif st == "error":
+                    msg, done = f"✗ {label}: {j.get('msg', '')}", True
+                elif j.get("age", 0) > 120:
+                    return
+                else:
+                    msg = f"⬇ {label}  · saving on your computer…"
+            elif st == "waiting" and j.get("pick"):
+                if j.get("age", 0) > 15:
+                    t.flash = ("✗ upload: the helper on your computer didn't answer (press S to check)", time.time() + 8)
+                    return
+                msg = "⬆ opening the picker on your computer…"
+            elif st == "confirm" and j.get("pick"):
+                msg = (f"⬆ choose {'a folder' if j['pick'] == 'folder' else 'files'} on your computer"
+                       f"  → {os.path.basename(dest) or dest}/")
+            elif st == "waiting":
+                if j.get("age", 0) > 30:
+                    t.flash = ("✗ upload: no connected computer of yours has those files (helper running there?)",
+                               time.time() + 8)
+                    return
+                msg = "⬆ asking your computer…"
+            elif st == "confirm":
+                msg = "⬆ confirm the upload on your computer…"
+            elif st == "uploading":
+                msg = f"⬆ uploading…  {human(j.get('bytes', 0))}"
+            elif st == "done":
+                files = j.get("files", [])
+                msg = (f"✓ uploaded {', '.join(files[:3])}{' …' if len(files) > 3 else ''} → {os.path.basename(dest)}/"
+                       + (f"  ({j['msg']})" if j.get("msg") else ""))
+                t.reveal, done = dest, True
+            elif st == "cancelled":
+                msg, done = ("⬆ upload cancelled · nothing kept" if j.get("msg") == "cancelled in ftree"
+                             else "⬆ upload cancelled"), True
+            elif st == "error":
+                msg, done = f"✗ upload: {j.get('msg', '')}", True
+            else:
+                continue
+            t.flash = (msg, time.time() + (8 if done else 600))
+            if done:
+                return
+    finally:
+        t.jobs -= 1
+        if jid in t.uploads:
+            t.uploads.remove(jid)
+
+
+def cancel_uploads(t):
+    """✕ cancel / x: stop this pane's running uploads; the daemon removes whatever of them already landed."""
+    ids = list(t.uploads)
+    if not ids:
+        t.flash = ("no upload running here", time.time() + 2); return
+    t.flash = ("⬆ cancelling…", time.time() + 10)
+    errs = [r["error"] for r in (audio_call("/cancel", {"id": i, "user": me()}) for i in ids) if r.get("error")]
+    if errs:  # the watcher shows "cancelled" for the ones that worked
+        t.flash = (f"✗ cancel: {errs[0]}", time.time() + 6)
+
+
+def pick_upload(t, kind):
+    """u / U: a file (folder) picker opens on this person's computer, what they choose uploads to the selected folder."""
+    if LOCAL:
+        t.flash = ("local mode: drag files from Finder / your file manager onto a folder to copy them in", time.time() + 6)
+        return
+    dest = drop_target(t)
+    res = audio_call("/pick-request", {"dest": dest, "kind": kind, "user": me()})
+    if res.get("error") == "no-helper":
+        t.flash = ("⬆ upload needs the helper on your computer: press S to set it up", time.time() + 10)
+    elif res.get("error") == "old-helper":
+        t.flash = ("⬆ your computer's helper is too old for this: press S and run the install again", time.time() + 10)
+    elif res.get("error"):
+        t.flash = (f"✗ upload: {res['error']}", time.time() + 6)
+    else:
+        t.flash = ("⬆ opening the picker on your computer…", time.time() + 60)
+        watch_job(t, res["id"], kind, dest)
+
+
+def unique_dest(dest, name):
+    """dest/name, or "name (1).ext", "name (2).ext", ... when that is taken: never overwrites."""
+    stem, dot, extn = name.partition(".") if not name.startswith(".") else (name, "", "")
+    cand, n = os.path.join(dest, name), 1
+    while os.path.lexists(cand):
+        cand = os.path.join(dest, f"{stem} ({n}){dot}{extn}"); n += 1
+    return cand
+
+
+def copy_local(t, dest, paths):
+    """Local mode: files / folders dropped from this computer's file manager are copied into dest."""
+    done, failed = [], []
+    t.jobs += 1
+    try:
+        for src in paths:
+            src = os.path.expanduser(src)
+            if not os.path.lexists(src) or os.path.realpath(dest).startswith(os.path.realpath(src) + os.sep):
+                failed.append(os.path.basename(src)); continue
+            target = unique_dest(dest, os.path.basename(src.rstrip("/")))
+            t.flash = (f"⬆ copying {os.path.basename(src)}…", time.time() + 60)
+            try:
+                if os.path.isdir(src) and not os.path.islink(src):
+                    shutil.copytree(src, target, symlinks=True)
+                else:
+                    shutil.copy2(src, target, follow_symlinks=False)
+                done.append(os.path.basename(target))
+            except OSError:
+                failed.append(os.path.basename(src))
+    finally:
+        t.jobs -= 1
+    if done:
+        t.reveal = dest
+    msg = (f"✓ copied {', '.join(done[:3])}{' …' if len(done) > 3 else ''} → {os.path.basename(dest) or dest}/"
+           if done else "✗ nothing copied")
+    t.flash = (msg + (f"  ·  ✗ {', '.join(failed[:3])}" if failed else ""), time.time() + 5)
+
+
+def upload(t, dest, paths):
+    if LOCAL:
+        return copy_local(t, dest, paths)
+    res = audio_call("/upload-request", {"paths": paths, "dest": dest, "user": me()})
+    if res.get("error") == "no-helper":
+        t.flash = ("⬆ no helper on your computer: press S to set it up (or drop onto the browser tab)", time.time() + 10)
+    elif res.get("error"):
+        t.flash = (f"✗ upload: {res['error']}", time.time() + 6)
+    else:
+        t.flash = ("⬆ copying…" if LOCAL else "⬆ asking your computer…", time.time() + 60)
+        watch_job(t, res["id"], "", dest)
+
+
+WIN_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def parse_drop(text):
+    """Local paths from what a terminal types when files are dropped on it, [] if it's other text.
+    kitty: paths or file:// URIs, GNOME Terminal: '/a b/c', iTerm2: /a\\ b/c, Windows Terminal: "C:\\a b\\c"."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text or len(text) > 200_000:
+        return []
+    out = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if re.search(r"""(^|[\s"'])(?:[A-Za-z]:\\|\\\\)""", line):  # Windows paths: backslashes aren't escapes
+            toks = [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', line)]
+        elif line[0] not in "'\"" and "\\" not in line and not all(
+                w.startswith(("/", "file://")) for w in line.split()):
+            toks = [line]  # kitty over ssh: one unquoted path per line, spaces and ' included
+        else:
+            try:
+                toks = shlex.split(line)
+            except ValueError:
+                return []
+        for tok in toks:
+            if tok.startswith("file://"):
+                tok = urllib.parse.unquote(urllib.parse.urlsplit(tok).path)
+                if re.match(r"^/[A-Za-z]:/", tok):  # file:///C:/x
+                    tok = tok[1:].replace("/", "\\")
+            if not (tok.startswith("/") or WIN_PATH.match(tok)):
+                return []
+            out.append(tok)
+    return out
+
+
+def drop_target(t):
+    if not t.rows:
+        return t.root
+    path, _, isdir, _ = t.rows[t.sel]
+    return path if isdir else os.path.dirname(path)
+
+
+def set_drop(t, paths):
+    t.drop = paths
+    # report the pointer even without a button, so the row under it lights up while choosing
+    sys.stdout.write("\033[?1003h" if paths else "\033[?1003l\033[?1000h\033[?1002h"); sys.stdout.flush()
+
+
+def target_worker(t):
+    """Keep the browser tab's drop zone pointed at the folder selected here (only if the daemon is up)."""
+    sent = None
+    while True:
+        t.target_kick.wait()
+        t.target_kick.clear()
+        d = t.target
+        if d == sent or not audio:
+            continue
+        try:
+            req = urllib.request.Request(f"http://{audio.HOST}:{audio.PORT}/target",
+                                         data=json.dumps({"user": me(), "dir": d}).encode(),
+                                         headers={"X-Ftree-Token": audio.token(), "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=1).close()
+            sent = d
+        except OSError:
+            pass
+        time.sleep(0.15)
+
+
+LOCKED_FILE = os.environ.get("FTREE_LOCKED_FILE") or os.path.expanduser("~/.config/ftree/locked-folders")
+LOCKED_DEFAULT = """# ftree asks you to type "confirm" before moving anything into, out of, or containing these folders.
+# One folder per line; ~ works. Example:
+# ~/my-production-app
+"""
+
+
+def locked_folders():
+    try:
+        with open(LOCKED_FILE) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(LOCKED_FILE), exist_ok=True)
+        with open(LOCKED_FILE, "w") as f:
+            f.write(LOCKED_DEFAULT)
+        lines = LOCKED_DEFAULT.splitlines()
+    except OSError:
+        lines = []
+    return [os.path.realpath(os.path.expanduser(l.strip())) for l in lines if l.strip() and not l.lstrip().startswith("#")]
+
+
+def touches_locked(src, dest):
+    """The locked folder a move would change (src inside / is / contains one, or dest inside one), else None."""
+    rs, rd = os.path.realpath(src), os.path.realpath(dest)
+    for lk in locked_folders():
+        if rs == lk or rs.startswith(lk + os.sep) or lk.startswith(rs + os.sep) or rd == lk or rd.startswith(lk + os.sep):
+            return lk
+    return None
+
+
+def move_problem(src, dest):
+    name = os.path.basename(src)
+    if not os.path.lexists(src):
+        return f"{name} is gone"
+    if os.path.dirname(src) == dest:
+        return f"{name} is already in {os.path.basename(dest) or dest}/"
+    if os.path.isdir(src) and not os.path.islink(src) and (dest == src or dest.startswith(src + os.sep)):
+        return f"can't move {name}/ into itself"
+    if os.path.lexists(os.path.join(dest, name)):
+        return f"{os.path.basename(dest) or dest}/ already has a {name}"
+    if not os.access(dest, os.W_OK | os.X_OK) or not os.access(os.path.dirname(src), os.W_OK | os.X_OK):
+        return "no permission to move it there"
+    return None
+
+
+def move_path(src, new):
+    try:
+        os.rename(src, new)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.move(src, new)  # another filesystem: copy + delete
+
+
+def after_move(t, old, new):
+    """Keep open folders open under their new path, show and select the moved item."""
+    t.open = {new + p[len(old):] if p == old or p.startswith(old + os.sep) else p for p in t.open}
+    t.open.add(os.path.dirname(new))
+    t.build(); t.git_status()
+    for i, row in enumerate(t.rows):
+        if row[0] == new:
+            t.sel = i
+            break
+
+
+def ask_move(t, src, dest):
+    problem = move_problem(src, dest)
+    if problem:
+        t.flash = (f"↪ {problem}", time.time() + 4)
+        return
+    t.confirm = {"src": src, "dest": dest, "locked": touches_locked(src, dest), "typed": ""}
+
+
+def do_move(t):
+    c, t.confirm = t.confirm, None
+    src, dest = c["src"], c["dest"]
+    problem = move_problem(src, dest)  # again: things may have changed while asking
+    if problem:
+        t.flash = (f"↪ {problem}", time.time() + 4); return
+    new = os.path.join(dest, os.path.basename(src))
+    try:
+        move_path(src, new)
+    except OSError as e:
+        t.flash = (f"✗ move failed: {e.strerror or e}", time.time() + 6); return
+    t.undo.append((new, src))
+    after_move(t, src, new)
+    t.flash = (f"↪ moved {os.path.basename(src)} → {os.path.basename(dest) or dest}/   (z undoes)", time.time() + 6)
+
+
+def undo_move(t):
+    if not t.undo:
+        t.flash = ("↩ nothing to undo", time.time() + 2); return
+    new, old = t.undo[-1]
+    if not os.path.lexists(new):
+        t.undo.pop(); t.flash = (f"↩ can't undo: {os.path.basename(new)} isn't there any more", time.time() + 5); return
+    if os.path.lexists(old):
+        t.undo.pop(); t.flash = (f"↩ can't undo: {old} exists again", time.time() + 5); return
+    try:
+        move_path(new, old)
+    except OSError as e:
+        t.flash = (f"✗ undo failed: {e.strerror or e}", time.time() + 6); return
+    t.undo.pop()
+    after_move(t, new, old)
+    t.flash = (f"↩ moved {os.path.basename(old)} back to {os.path.basename(os.path.dirname(old))}/", time.time() + 5)
+
+
+def drag_hover(t, my):
+    d = t.mdrag
+    d["my"] = my
+    i = t.top + my - 1
+    if my >= 1 and 0 <= i < len(t.rows):
+        t.sel = i
+    if t.rows and t.rows[t.sel][0] != d["hover"]:
+        d["hover"], d["since"] = t.rows[t.sel][0], time.time()
+
+
+def drag_tick(t, h):
+    """While dragging: the list scrolls with the pointer on the first / last row, a closed folder opens after 0.8 s."""
+    d = t.mdrag
+    if d["my"] <= 1 and t.sel > 0 and t.sel == t.top:
+        t.sel -= 1
+    elif d["my"] >= h - 1 and t.sel < len(t.rows) - 1:
+        t.sel += 1
+    if t.rows and t.rows[t.sel][0] != d["hover"]:
+        d["hover"], d["since"] = t.rows[t.sel][0], time.time()
+    p, _, isdir, _ = t.rows[t.sel] if t.rows else ("", 0, False, ())
+    if isdir and p not in t.open and p != d["src"] and time.time() - d["since"] > 0.8:
+        t.open.add(p); t.build(); t.git_status()
+        d["since"] = float("inf")
+
+
+def drag_release(t, my):
+    d, t.mdrag = t.mdrag, None
+    i = t.top + my - 1
+    if not (my >= 1 and 0 <= i < len(t.rows)):
+        t.flash = ("↪ move cancelled", time.time() + 2); return
+    t.sel = i
+    ask_move(t, d["src"], drop_target(t))
+
+
+def activate(scr, t):
+    path, _, isdir, _ = t.rows[t.sel]
+    if isdir:
+        t.open.symmetric_difference_update({path})
+        t.build(); t.git_status()
+    elif audio and audio.is_audio(path) and os.path.isfile(path):
+        play_audio(scr, t, path)
+    elif os.path.isfile(path):
+        view_file(scr, path)
+        t.git_status()
+
+
+def main(scr, root):
+    write_lesskey()
+    curses.curs_set(0)
+    init_colors()
+    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+    curses.mouseinterval(0)
+    # also report motion while a button is held, so dragging the scrollbar follows the pointer
+    sys.stdout.write("\033[?1002h"); sys.stdout.flush()
+    sys.stdout.write("\033[?2004h"); sys.stdout.flush()  # bracketed paste: tells a file drop from typing
+    if os.environ.get("TMUX"):
+        # with tmux extended-keys on, terminals like iTerm2 send Shift+letter as CSI u; tmux 3.4 drops those
+        # for apps that didn't ask for them, so D / G never arrived. Ask, and decode them in read_key.
+        sys.stdout.write("\033[>4;1m"); sys.stdout.flush()
+    scr.timeout(2000)
+    # no insert/delete-line or scroll-region shortcuts: inside tmux they leave stale rows behind
+    scr.idlok(False)
+    scr.idcok(False)
+    scr.scrollok(False)
+    t = Tree(root)
+    t.build()
+    threading.Thread(target=t.git_worker, daemon=True).start()
+    threading.Thread(target=target_worker, args=(t,), daemon=True).start()
+    while True:
+        try:
+            return loop(scr, t)
+        except Exception:
+            import traceback
+            with open(os.path.expanduser("~/.cache/ftree.log"), "a") as f:
+                f.write(time.ctime() + "\n" + traceback.format_exc())
+            time.sleep(0.2)
+
+
+CSI_KEY = re.compile(r"\[(\d+);(\d+)u|\[27;(\d+);(\d+)~")
+PASTE = -2  # read_key: text was pasted / files were dropped (in t.pasted)
+
+
+def read_paste(scr, t):
+    """After ESC[200~: everything up to ESC[201~."""
+    buf = bytearray()
+    scr.timeout(200)
+    try:
+        idle = 0
+        while len(buf) < 1_000_000 and idle < 10:
+            c = scr.getch()
+            if c == -1:
+                idle += 1
+                continue
+            idle = 0
+            if 0 <= c < 256:
+                buf.append(c)
+            if buf.endswith(b"\x1b[201~"):
+                del buf[-6:]
+                break
+    finally:
+        scr.timeout(t.tick())
+    t.pasted = buf.decode("utf-8", "replace")
+    return PASTE
+
+
+def read_key(scr, t):
+    """getch, plus extended keys (ESC[68;2u = Shift+D, ESC[27;5;108~ = Ctrl+L) turned back into plain keys,
+    and pastes / file drops (bracketed, or a burst of text from a terminal without bracketed paste) as PASTE."""
+    k = scr.getch()
+    if 32 <= k < 256 and k != 127:  # a burst of text at once is a paste, not typing
+        burst = [k]
+        scr.nodelay(True)
+        try:
+            while len(burst) < 200_000:
+                c = scr.getch()
+                if c == -1:
+                    break
+                burst.append(c)
+        finally:
+            scr.timeout(t.tick())
+        if len(burst) >= 6 and all(c < 256 for c in burst) and (47 in burst or 92 in burst):  # has / or \
+            t.pasted = bytes(burst).decode("utf-8", "replace")
+            return PASTE
+        for c in reversed(burst[1:]):
+            curses.ungetch(c)
+        return k
+    if k != 27:
+        return k
+    seq = ""
+    scr.nodelay(True)
+    try:
+        while len(seq) < 16:
+            c = scr.getch()
+            if c == -1:
+                break
+            seq += chr(c)
+            if len(seq) > 1 and (chr(c).isalpha() or c == ord("~")):
+                break
+    finally:
+        scr.timeout(t.tick())
+    if seq == "[200~":
+        return read_paste(scr, t)
+    if not seq:
+        return 27  # Esc on its own
+    m = CSI_KEY.fullmatch(seq)
+    if not m:
+        return -1
+    code, mod = (int(m[1]), int(m[2])) if m[1] else (int(m[4]), int(m[3]))
+    mods = mod - 1  # bit 1 shift, 2 alt, 4 ctrl
+    if mods & 2:
+        return -1
+    if mods & 4:
+        return code & 0x1F if chr(code).isalpha() else -1
+    return ord(chr(code).upper()) if mods & 1 else code
+
+
+def loop(scr, t):
+    t.git_status()
+    t.build()
+    last = time.time()
+    while True:
+        theme_check(scr)
+        draw(scr, t)
+        try:
+            scr.timeout(t.tick())
+            k = read_key(scr, t)
+        except KeyboardInterrupt:
+            return
+        if t.reveal:  # an upload landed: show it
+            t.open.add(t.reveal); t.reveal = None; t.build()
+        if t.mdrag:
+            drag_tick(t, scr.getmaxyx()[0])
+        if t.confirm and k != -1:  # move waiting: Enter (or "confirm" typed + Enter for locked folders), Esc cancels
+            c = t.confirm
+            if k == curses.KEY_MOUSE:
+                try:
+                    curses.getmouse()
+                except curses.error:
+                    pass
+            elif k == 27 or (not c["locked"] and k in (ord("n"), ord("q"))):
+                t.confirm = None; t.flash = ("↪ move cancelled", time.time() + 2)
+            elif k in (10, 13, curses.KEY_ENTER):
+                if not c["locked"] or c["typed"].strip().lower() == "confirm":
+                    do_move(t)
+                else:
+                    c["typed"], c["wrong"] = "", True
+            elif c["locked"] and k in (curses.KEY_BACKSPACE, 127, 8):
+                c["typed"] = c["typed"][:-1]
+            elif c["locked"] and 32 <= k < 127 and len(c["typed"]) < 20:
+                c["typed"] += chr(k)
+            continue
+        if t.mdrag and k in (27, ord("q")):
+            t.mdrag = None; t.flash = ("↪ move cancelled", time.time() + 2)
+            continue
+        if t.rows and drop_target(t) != t.target:  # the browser tab's drop zone follows the selection
+            t.target = drop_target(t); t.target_kick.set()
+        if k == -1 or time.time() - last > 5:
+            t.build(); last = time.time()
+            if k == -1:
+                continue
+        if k == PASTE:
+            paths = parse_drop(t.pasted)
+            if paths:
+                set_drop(t, paths)
+            else:  # keep it, so an unknown terminal's drop format can be added
+                try:
+                    with open(os.path.expanduser("~/.cache/ftree/rejected-pastes.log"), "a") as f:
+                        f.write(f"{time.ctime()}  {me()}  {t.pasted[:2000]!r}\n")
+                except OSError:
+                    pass
+                t.flash = ("paste ignored: not file paths" + ("" if LOCAL else " (u / ⬆ files uploads with a picker)"),
+                           time.time() + 5)
+            continue
+        if t.drop:  # choosing the folder for dropped files: click / Enter = here, Esc or q = cancel
+            if k in (27, ord("q")):
+                set_drop(t, None); t.flash = ("⬆ upload cancelled", time.time() + 2)
+                continue
+            if k in (10, 13, curses.KEY_ENTER) and t.rows:
+                dest, paths = drop_target(t), t.drop
+                set_drop(t, None)
+                t.flash = ("⬆ copying…" if LOCAL else "⬆ asking your computer…", time.time() + 60)
+                threading.Thread(target=upload, args=(t, dest, paths), daemon=True).start()
+                continue
+            if k == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, b = curses.getmouse()
+                except curses.error:
+                    continue
+                if b & curses.BUTTON4_PRESSED:
+                    t.sel = max(t.sel - 3, 0)
+                elif b & getattr(curses, "BUTTON5_PRESSED", 0x200000):
+                    t.sel = min(t.sel + 3, len(t.rows) - 1)
+                elif my >= 1 and t.top + my - 1 < len(t.rows):
+                    t.sel = t.top + my - 1  # the row under the pointer
+                    if b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                        dest, paths = drop_target(t), t.drop
+                        set_drop(t, None)
+                        t.flash = ("⬆ copying…" if LOCAL else "⬆ asking your computer…", time.time() + 60)
+                        threading.Thread(target=upload, args=(t, dest, paths), daemon=True).start()
+                continue
+        if k in (ord("q"),):
+            return
+        if not t.rows:
+            continue
+        path, depth, isdir, _ = t.rows[t.sel]
+        if k == 12:  # Ctrl+L: full repaint
+            scr.clear()
+        elif k == curses.KEY_RESIZE:
+            curses.update_lines_cols()
+        elif k in (curses.KEY_DOWN, ord("j")):
+            t.sel = min(t.sel + 1, len(t.rows) - 1)
+        elif k in (curses.KEY_UP, ord("k")):
+            t.sel = max(t.sel - 1, 0)
+        elif k in (curses.KEY_NPAGE,):
+            t.sel = min(t.sel + scr.getmaxyx()[0] - 2, len(t.rows) - 1)
+        elif k in (curses.KEY_PPAGE,):
+            t.sel = max(t.sel - scr.getmaxyx()[0] + 2, 0)
+        elif k in (curses.KEY_HOME, ord("g")):
+            t.sel = 0
+        elif k in (curses.KEY_END, ord("G")):
+            t.sel = len(t.rows) - 1
+        elif k in (curses.KEY_RIGHT, ord("l")):
+            if isdir and path not in t.open:
+                t.open.add(path); t.build(); t.git_status()
+            elif isdir:
+                t.sel = min(t.sel + 1, len(t.rows) - 1)
+            else:
+                view_file(scr, path)
+        elif k in (curses.KEY_LEFT, ord("h")):
+            if isdir and path in t.open:
+                t.open.discard(path); t.build()
+            else:
+                parent = os.path.dirname(path)
+                for i in range(t.sel, -1, -1):
+                    if t.rows[i][0] == parent:
+                        t.sel = i; break
+        elif k in (10, 13, curses.KEY_ENTER, ord(" ")):
+            activate(scr, t)
+        elif k == ord("e") and not isdir:
+            edit_file(scr, path); t.git_status(); t.build()
+        elif k == ord("b") and not isdir:
+            if ext(path) in BROWSER_EXT | OFFICE_EXT and os.path.isfile(path):
+                open_page(scr, t, path)
+            else:
+                t.flash = ("b opens HTML, pictures, PDFs and office files in the browser tab", time.time() + 2)
+        elif k == ord("D"):
+            download(scr, t, path, isdir)
+        elif k == ord("S"):
+            setup_helper(scr, t)
+        elif k == ord("?"):  # same cheat sheet as Alt+/ in tmux
+            run_popup(scr, os.path.expanduser("~/.local/bin/cs-keys"), "keys", "92%", "90%", env={"FTREE_USER": me()})
+        elif k == ord("z"):
+            undo_move(t)
+        elif k in (ord("u"), ord("U")):
+            t.flash = ("⬆ opening the picker on your computer…", time.time() + 60)  # now, so the header goes live
+            threading.Thread(target=pick_upload, args=(t, "files" if k == ord("u") else "folder"), daemon=True).start()
+        elif k == ord("x"):
+            threading.Thread(target=cancel_uploads, args=(t,), daemon=True).start()
+        elif k == ord("p") and audio:
+            res = audio_call("/cmd", {"cmd": "toggle"})
+            t.flash = (("♫ " + res["error"]) if res.get("error") else
+                       "⏯ play/pause" if res.get("tabs") else "♫ no player tab open", time.time() + 2)
+        elif k == ord("."):
+            t.hidden = not t.hidden; t.build()
+        elif k == ord("i"):
+            t.icons = not t.icons
+        elif k == ord("r"):
+            t.git_status(); t.build()
+        elif k == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, b = curses.getmouse()
+            except curses.error:
+                continue
+            h, w = scr.getmaxyx()
+            on_bar = mx >= w - 1 and scrollbar(t, h - 1) is not None
+            if t.mdrag:  # dragging a file / folder: release on a folder asks to move it there
+                if b & curses.BUTTON1_RELEASED:
+                    drag_release(t, my)
+                else:
+                    drag_hover(t, my)
+                continue
+            if b & curses.REPORT_MOUSE_POSITION and t.press and not t.dragging:
+                if my >= 1 and t.top + my - 1 != t.press[0]:  # held and moved off the row: a drag
+                    i, path = t.press
+                    t.press = None
+                    if i < len(t.rows) and t.rows[i][0] == path:
+                        t.mdrag = {"src": path, "my": my, "hover": None, "since": 0.0}
+                        drag_hover(t, my)
+                continue
+            if b & curses.BUTTON1_PRESSED and on_bar:
+                t.dragging = True
+                scroll_to(t, my, h - 1)
+            elif b & curses.REPORT_MOUSE_POSITION and (t.dragging or on_bar):
+                t.dragging = True  # motion is only reported while a button is held
+                scroll_to(t, my, h - 1)
+            elif b & curses.BUTTON1_RELEASED or (on_bar and b & curses.BUTTON1_CLICKED):
+                if t.dragging or on_bar:
+                    scroll_to(t, my, h - 1)
+                elif t.press:  # pressed and released on the same row: a click
+                    i, path = t.press
+                    if i < len(t.rows) and t.rows[i][0] == path:
+                        t.sel = i
+                        activate(scr, t)
+                t.press = None
+                t.dragging = False
+            elif b & curses.BUTTON4_PRESSED:
+                t.sel = max(t.sel - 3, 0)
+            elif b & getattr(curses, "BUTTON5_PRESSED", 0x200000):
+                t.sel = min(t.sel + 3, len(t.rows) - 1)
+            elif b & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED) and my == 0:
+                for x0, x1, action in t.buttons:
+                    if x0 <= mx < x1:
+                        t.flash = ("⬆ cancelling…" if action == "cancel" else "⬆ opening the picker on your computer…",
+                                   time.time() + 60)
+                        threading.Thread(target=cancel_uploads if action == "cancel" else pick_upload,
+                                         args=(t,) if action == "cancel" else (t, action), daemon=True).start()
+            elif b & curses.BUTTON1_PRESSED and my >= 1:  # opens on release (a drag moves it instead)
+                i = t.top + my - 1
+                if i < len(t.rows):
+                    t.sel = i
+                    t.press = (i, t.rows[i][0])
+            elif b & curses.BUTTON1_CLICKED and my >= 1:  # terminals that only report whole clicks
+                i = t.top + my - 1
+                if i < len(t.rows):
+                    t.sel = i
+                    activate(scr, t)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__); sys.exit()
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(main, sys.argv[1] if len(sys.argv) > 1 else ".")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\033[?1003l\033[?1002l\033[?2004l" + ("\033[>4;0m" if os.environ.get("TMUX") else ""))
+        sys.stdout.flush()

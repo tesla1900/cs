@@ -1,0 +1,119 @@
+#!/usr/bin/python3 -sS
+"""cs-vibe — look & motion of the cs workspace (palette, status-bar sprite, splash, lofi scene).
+
+  cs-vibe menu [session]        pick theme / motion / idle scene (first run: welcome; Alt+T in tmux)
+  cs-vibe set theme|motion|idle|level VALUE [--session S]    e.g. set theme arcade · set motion calm · set idle 10|off · set level pro
+  cs-vibe get [theme|motion|idle|level]    show the current settings
+  cs-vibe splash | scene        play the launch intro / idle scene now (any key stops it)
+  cs-vibe intro                 the intro cs plays on attach (only with motion on)
+  cs-vibe apply [session|--all] push settings into tmux · ensure SESSION: first-run menu, then apply
+  cs-vibe status-right SESSION [ACTIVITY ATTACHED LOCKED]   status-bar chunk tmux asks for every 2 s (sprite + clock; starts the idle scene)
+  cs-vibe install-vim           regenerate the vim colour schemes (lofi_dusk / lofi_arcade)
+
+Settings are per person (tmux session claude-<name>), stored in ~/.config/cs/vibe/<name>.conf.
+Source of truth for colours and sprites: ~/.local/lib/cs/vibe.py.
+"""
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
+import vibe
+
+
+def opt(args, flag):
+    if flag in args:
+        i = args.index(flag)
+        v = args[i + 1] if i + 1 < len(args) else ""
+        del args[i:i + 2]
+        return v
+    return None
+
+
+def main():
+    a = sys.argv[1:]
+    session = opt(a, "--session")
+    cmd = a.pop(0) if a else "menu"
+    if cmd == "status-right":
+        sys.stdout.write(vibe.status_right(*(a[:5] if a else [session or ""])))
+    elif cmd == "menu":
+        vibe.run_menu(a[0] if a else session, first="--first" in a)
+    elif cmd == "ensure":
+        vibe.ensure(a[0] if a else session)
+    elif cmd == "apply":
+        for s in (vibe.live_sessions() if "--all" in a else [a[0] if a else session]):
+            vibe.apply_session(s)
+    elif cmd == "set":
+        key, val = (a + ["", ""])[:2]
+        who = vibe.who_am_i(session)
+        pr = vibe.load_prefs(who)
+        if key == "theme" and val in vibe.THEMES:
+            pr["theme"] = val
+        elif key in ("motion", "mode") and val in vibe.MODES:
+            pr["mode"] = val
+        elif key == "idle" and (val == "off" or val.isdigit()):
+            pr["idle"] = 0 if val == "off" else int(val)
+        elif key in ("level", "skill") and val in vibe.LEVELS:
+            pr["level"] = val
+        else:
+            sys.exit(f"usage: cs vibe set theme {'|'.join(vibe.THEMES)} · motion {'|'.join(vibe.MODES)} · idle <minutes>|off · level {'|'.join(vibe.LEVELS)}")
+        vibe.save_prefs(who, dict(pr, chosen=True))
+        if session or who:
+            vibe.apply_session(session or "claude-" + who)
+        print(f"{key} = {val}")
+    elif cmd == "get":
+        pr = vibe.load_prefs(vibe.who_am_i(session))
+        key = a[0] if a else ""
+        if key == "motion":
+            key = "mode"
+        print(pr[key] if key in pr else f"theme {pr['theme']} · motion {pr['mode']} · idle {pr['idle'] or 'off'} · level {pr['level']}")
+    elif cmd == "intro":  # what cs plays before attaching: only with motion on
+        pr = vibe.load_prefs(vibe.who_am_i(session))
+        if pr["mode"] == "on":
+            vibe.run_splash(pr["theme"])
+    elif cmd == "splash":
+        vibe.run_splash(vibe.my_theme(session)["name"])
+    elif cmd == "scene":
+        vibe.run_scene(vibe.my_theme(session)["name"])
+    elif cmd == "install-vim":
+        print(vibe.install_vim())
+    elif cmd == "snapshot" and a[0] == "cat":  # dev: contact sheet of every cat pose
+        t = vibe.theme(a[1])
+        W, ground = 21 * 11 + 2, 17
+        cv = vibe.Canvas(W, 9)
+        cv.fill(vibe.mix(t["bg"], t["violet"], .15))
+        for x in range(W):
+            cv.put(x, ground, t["panel"])
+        poses = [("sit", 0, -1, 0.0), ("sit", 0, -1, 1.0), ("sit", 0, 1, 0.0), ("down", 0, 1, 0.0)] + \
+                [("walk", ph, 1, ph * 2) for ph in range(4)] + [("walk", ph, -1, ph * 2) for ph in range(3)]
+        for i, (mode, ph, face, now) in enumerate(poses):
+            cat = vibe.Cat(2 + i * 21, 0, 999)
+            cat.mode, cat.phase, cat.face, cat.frame = mode, ph, face, int(now)
+            cat.draw(cv, t, ground, now)
+        scale = 7
+        with open(a[2], "wb") as f:
+            f.write(b"P6 %d %d 255\n" % (W * scale, 18 * scale))
+            for row in cv.px:
+                f.write(b"".join(bytes(int(v) for v in (vibe.rgb(c) if isinstance(c, str) else c)) * scale for c in row) * scale)
+    elif cmd == "snapshot":  # dev: cs-vibe snapshot scene|splash THEME out.ppm  (view with ffmpeg -> png)
+        kind, name, out = a[0], a[1], a[2]
+        t = vibe.theme(name)
+        w, h = (80, 24) if kind == "scene" else (64, 14)
+        cv, sc = vibe.Canvas(w, h), vibe.Scene(w, h, t, rain=kind == "scene")
+        for i in range(8):
+            sc.step()
+        sc.draw(cv, 12.5)
+        if kind == "splash":
+            vibe.draw_logo(cv, t, (w - vibe.LOGO_W) // 2 - 2, 3, 99)
+        scale = 8
+        with open(out, "wb") as f:
+            f.write(b"P6 %d %d 255\n" % (w * scale, h * 2 * scale))
+            for row in cv.px:
+                line = b"".join(bytes(int(v) for v in (vibe.rgb(c) if isinstance(c, str) else c)) * scale for c in row)
+                f.write(line * scale)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

@@ -1,0 +1,148 @@
+# Cheat sheet shown by Alt+/ (and ? in ftree). Edit freely:
+#   "## Title" starts a section; other lines are "keys<2+ spaces>what it does".
+
+## Tabs (bar on top = tmux windows)
+Alt+1 … Alt+9      go to tab N
+Alt+[ / Alt+]      previous / next tab
+click tab name     go to that tab
+click +            new tab (tree+Claude) here
+click ✕ on tab     close current tab (y/n)
+wheel on tab bar   previous / next tab
+right-click tab    menu: rename, move, kill
+Ctrl+B w           pick tab/session from list
+Ctrl+B l           last used tab
+Ctrl+B ,           rename tab
+Ctrl+B .           move tab to number
+Ctrl+B &           close tab (asks y/n)
+Ctrl+B c           new plain shell tab
+cs                 new ftree+Claude tab here
+
+## Panes
+Alt+/              this cheat sheet
+Alt+← ↑ ↓ →        move to pane
+Alt+Shift+arrows   resize pane (or drag border)
+Alt+z              zoom pane / unzoom
+Alt+v              paste clipboard picture into Claude
+Alt+n              new Claude pane beside
+Alt+s              new Claude pane below
+Alt+w              close pane (asks y/n)
+click + claude     new Claude far right (noob)
+click ✕ claude     close focused Claude (noob)
+Ctrl+B q           show pane numbers (press N)
+Ctrl+B o           next pane
+Ctrl+B { / }       swap with prev / next pane
+Ctrl+B Space       cycle pane layouts
+Ctrl+B !           pane → its own tab
+
+## Sessions (tmux)
+Ctrl+B s           pick session from list
+Ctrl+B ( / )       previous / next session
+Ctrl+B $           rename session
+Ctrl+B d           detach (cs go to return)
+Ctrl+B r           reload tmux.conf
+Ctrl+B :           tmux command prompt
+
+## Scroll & copy
+wheel              scroll back, 10 lines per tick (q / Esc exits)
+Ctrl+B [           scroll mode by keyboard
+  ↑ ↓ PgUp PgDn    move (in scroll mode)
+  / ?              search down / up, n next
+  v … y           select, copy to laptop
+mouse drag         select = copy to laptop
+2× / 3× click      copy word / line
+Option+drag        terminal's own select
+
+## cs
+cs                 new session here
+cs new [name] [dir]  new session in dir
+cs ls [--all]      list sessions (--all: all)
+cs go [who]        re-attach after reconnect
+cs done [name]     close a session
+cs vibe            look & motion menu
+cs mode noob|pro   buttons on / keys only
+
+## Look & motion
+Alt+T              theme/motion/idle/mode
+Alt+L              lofi scene now
+cs vibe set theme X  dusk | arcade
+cs vibe set motion X  on | calm | off
+cs vibe set idle X   minutes | off
+cs vibe splash     play the intro now
+status bar         sprite + colour drift
+ftree header       scanner while busy
+◆ amber tab/pane    Claude waits on you
+● mint tab/pane     Claude finished
+focus it / type     clears the highlight
+
+## File tree (ftree)
+j k / ↑ ↓          move
+h l / ← →          collapse / expand
+g G / Home End     top / bottom
+PgUp / PgDn        page
+Enter / Space      open / preview / toggle folder
+e                  edit file in vim
+b                  browser tab: HTML, pics, PDF, Office
+D                  download file / folder zip
+S                  set up laptop helper
+u / U              upload files / folder (picker)
+x / ✕ cancel       stop upload, remove what it sent
+p                  play / pause audio
+.                  hide/show dotfiles (shown by default)
+i                  icons on / off
+r                  refresh git colours
+Ctrl+L             redraw
+?                  this cheat sheet
+q                  quit tree
+
+## Upload (drag & drop)
+drop files on tree  upload: pick folder
+click folder, Enter  upload into it
+Esc                 cancel upload
+
+## Local mode (laptop)
+b                  open in your own app
+D                  show in Finder / files
+drop files on tree  copy into the folder
+Alt+v              = Claude's Ctrl+V
+S / u / U          not needed locally
+
+## Previews (vim / less)
+q                  close
+D                  download this file
+Ctrl+S             save (vim)
+← →                scroll sideways (sheets, PDF)
+
+## Log preview (live)
+Enter on a log     live view, follows
+wheel / k / PgUp   scroll up = pause
+G / End / F        follow again
+scroll to bottom   follow again
+j k ↑ ↓            line
+Space / b          page down / up
+g / Home           top (loads older)
+/ ? then n N       search down / up
+w                  wrap (off: ← → sideways)
+e                  open in vim
+D                  download
+q / Esc            close
+
+## Picture preview
+t                  sharp (kitty) / colour blocks
+z                  fit window / actual size
+b                  show in browser tab
+D                  download
+q / Esc            close
+
+## Claude
+Ctrl+J / \+Enter   new line
+Esc                stop Claude
+Esc Esc            rewind / edit earlier msg
+Shift+Tab          switch mode (plan, auto…)
+/                  slash commands
+!                  run shell command
+@                  mention a file
+Ctrl+R             search prompt history
+Ctrl+O             show full transcript
+Ctrl+G             edit prompt in $EDITOR
+Ctrl+V             paste image
+Ctrl+C             clear input (twice = quit)

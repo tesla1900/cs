@@ -1,0 +1,7 @@
+{
+  "name": "local-mods",
+  "owner": { "name": "cs" },
+  "plugins": [
+    { "name": "usage-dock", "source": "./usage-dock", "description": "Usage bars above the prompt" }
+  ]
+}
