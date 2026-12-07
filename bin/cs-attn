@@ -10,6 +10,8 @@ Called by Claude Code hooks (~/.claude/settings.json) with the hook JSON on stdi
                    else done
   cs-attn resume   PostToolUse: clears a wait (you approved / answered); a done stays
   cs-attn clear [PANE]   UserPromptSubmit, pane focus: clear
+  cs-attn seen WINDOW    tab selected (tmux session-window-changed / client-session-changed): a done tab
+                   that stays the current tab of a focused client for SEEN_SECS is cleared (wait stays)
 
 State: pane option @attn = wait | done; window option @w_attn = strongest of its panes (wait > done).
 Looks come from ~/.tmux.conf (@attn_tab, pane-border-style) using per-person @t_* colours; the tint is a
@@ -54,6 +56,39 @@ def refresh_window(pane):
     tmux("refresh-client", "-S")
 
 
+SEEN_SECS = 7
+
+
+def seen(win):
+    """Clear a done tab once it has been the current tab for SEEN_SECS (re-selecting restarts the count)."""
+    import time
+    if tmux("display", "-p", "-t", win, "#{@w_attn}").strip() != "done":
+        return
+    token = str(time.time_ns())
+    tmux("set-option", "-w", "-t", win, "@attn_sel", token)
+    time.sleep(SEEN_SECS)
+    info = tmux("display", "-p", "-t", win, "#{@attn_sel}|#{window_active}|#{session_attached}|#{session_id}").strip()
+    sel, active, attached, sid = (info.split("|") + ["", "", "", ""])[:4]
+    if sel != token or active != "1" or attached in ("", "0"):
+        return      # left the tab, or selected again (that run counts afresh)
+    if "focused" not in tmux("list-clients", "-t", sid, "-F", "#{client_flags}"):
+        return
+    for line in tmux("list-panes", "-t", win, "-F", "#{pane_id} #{@attn}").splitlines():
+        pid, _, st = line.partition(" ")
+        if st.strip() == "done":
+            set_state(pid, "")
+    tmux("set-option", "-wu", "-t", win, "@attn_sel")
+
+
+def start_seen(pane):
+    """Done while its tab is already the current one: start the same count in the background."""
+    info = tmux("display", "-p", "-t", pane, "#{window_active}#{?session_attached,1,0}|#{window_id}").strip()
+    head, _, win = info.partition("|")
+    if head == "11" and win:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "seen", win], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def set_state(pane, state):
     if state and watching(pane):
         state = ""
@@ -66,6 +101,10 @@ def set_state(pane, state):
         tint = tmux("display", "-p", "-t", pane, "#{@t_tint_%s}" % state).strip()
         tmux("set-option", "-p", "-t", pane, "@attn", state, ";",
              *(["set-option", "-p", "-t", pane, "window-style", "bg=" + tint] if tint else []))
+        if state == "done":
+            refresh_window(pane)
+            start_seen(pane)
+            return
     else:
         tmux("set-option", "-pu", "-t", pane, "@attn", ";", "set-option", "-pu", "-t", pane, "window-style")
     refresh_window(pane)
@@ -130,6 +169,8 @@ def main():
         return
     if cmd == "clear":
         set_state(pane, "")
+    elif cmd == "seen":
+        seen(pane)
     elif cmd == "resume":
         if tmux("display", "-p", "-t", pane, "#{@attn}").strip() == "wait":
             set_state(pane, "")

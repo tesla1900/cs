@@ -73,6 +73,7 @@ ftree header       scanner while busy
 ◆ amber tab/pane    Claude waits on you
 ● mint tab/pane     Claude finished
 focus it / type     clears the highlight
+stay on tab 7 s     clears ● finished
 
 ## File tree (ftree)
 j k / ↑ ↓          move
