@@ -148,4 +148,4 @@ Ctrl+G             edit prompt in $EDITOR
 Ctrl+V             paste image
 Ctrl+C             clear input (twice = quit)
 cache 93%          prompt-cache hit, session
-● ● ●  (below)     last 3 prompts: green hit, red miss
+● ● ●  (below)     last 3 prompts: green hit (≥85%), red miss

@@ -20,12 +20,12 @@ function hitColor(p: number) {
   return p >= 80 ? 'success' : p >= 20 ? 'warning' : 'error'
 }
 
-// Last 3 prompts, oldest first: green ● = cache hit (≥50% of the input read from cache), red ● = miss;
+// Last 3 prompts, oldest first: green ● = cache hit (≥85% of the input read from cache), red ● = miss;
 // dim · fills the places not used yet.
 function lastThree(history: number[], Text: any) {
   const recent = history.slice(-DOTS)
   const pad = Array.from({ length: DOTS - recent.length }, () => <Text dimColor>·</Text>)
-  return [...pad, ...recent.map(p => <Text color={p >= 50 ? 'success' : 'error'}>●</Text>)]
+  return [...pad, ...recent.map(p => <Text color={p >= 85 ? 'success' : 'error'}>●</Text>)]
 }
 
 const WINDOW_LABELS: Record<string, string> = { five_hour: '5h', seven_day: '7d', spend_limit: '$lim' }
