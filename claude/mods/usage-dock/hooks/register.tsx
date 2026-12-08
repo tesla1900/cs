@@ -8,6 +8,7 @@ const now = atom({ plugin: 'usage-dock', key: 'now' } as const, 0)
 const EMPTY_CACHE: CacheStats = { read: 0, written: 0, fresh: 0, lastEndAt: 0, last: null, history: [] }
 const cache = atom({ plugin: 'usage-dock', key: 'cache' } as const, EMPTY_CACHE)
 const HISTORY = 8
+const DOTS = 3
 
 // First request of a prompt: hit = share of its input the prompt cache served
 function hitPct(read: number, written: number, fresh: number): number {
@@ -19,19 +20,12 @@ function hitColor(p: number) {
   return p >= 80 ? 'success' : p >= 20 ? 'warning' : 'error'
 }
 
-function hitMark(p: number): string {
-  return p >= 80 ? '●' : p >= 20 ? '◐' : '✗'
-}
-
-function ago(ms: number): string {
-  const mins = Math.round(ms / 60000)
-  if (mins < 1) return 'just now'
-  if (mins >= 60) return `${Math.floor(mins / 60)}h${mins % 60}m gap`
-  return `${mins}m gap`
-}
-
-function kTokens(n: number): string {
-  return n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`
+// Last 3 prompts, oldest first: green ● = cache hit (≥50% of the input read from cache), red ● = miss;
+// dim · fills the places not used yet.
+function lastThree(history: number[], Text: any) {
+  const recent = history.slice(-DOTS)
+  const pad = Array.from({ length: DOTS - recent.length }, () => <Text dimColor>·</Text>)
+  return [...pad, ...recent.map(p => <Text color={p >= 50 ? 'success' : 'error'}>●</Text>)]
 }
 
 const WINDOW_LABELS: Record<string, string> = { five_hour: '5h', seven_day: '7d', spend_limit: '$lim' }
@@ -118,7 +112,6 @@ export const register: Register = on => {
     const c = await read($, cache)
     if (u === null || u.meters.length === 0) return next(e)
     const total = c.read + c.written + c.fresh
-    const last = c.last
 
     const { Box, Text } = $.ui.resolve(e)
 
@@ -133,36 +126,15 @@ export const register: Register = on => {
           </Text>
         ))}
         {total > 0 && (
-          <Text>
-            <Text dimColor>cache </Text>
-            <Text color={hitColor(hitPct(c.read, c.written, c.fresh))}>
-              {Math.round(hitPct(c.read, c.written, c.fresh))}%
-            </Text>
-          </Text>
-        )}
-        {last !== null && (
-          <Text>
-            <Text dimColor>last </Text>
-            {last.gapMs === undefined ? (
-              <Text dimColor>new session</Text>
-            ) : (
-              <Text>
-                <Text color={hitColor(last.pct)}>
-                  {last.pct >= 80 ? '✓' : hitMark(last.pct)}
-                  {Math.round(last.pct)}%
-                </Text>
-                <Text dimColor> · {ago(last.gapMs)}</Text>
-                {last.pct < 20 && <Text color="error"> · {kTokens(last.written)} rewritten</Text>}
+          <Box flexDirection="column" alignItems="center">
+            <Text>
+              <Text dimColor>cache </Text>
+              <Text color={hitColor(hitPct(c.read, c.written, c.fresh))}>
+                {Math.round(hitPct(c.read, c.written, c.fresh))}%
               </Text>
-            )}
-          </Text>
-        )}
-        {c.history.length > 1 && (
-          <Text>
-            {c.history.map(p => (
-              <Text color={hitColor(p)}>{hitMark(p)}</Text>
-            ))}
-          </Text>
+            </Text>
+            <Text>{lastThree(c.history, Text)}</Text>
+          </Box>
         )}
         {u.usd !== undefined && <Text dimColor>${u.usd.toFixed(2)}</Text>}
       </Box>

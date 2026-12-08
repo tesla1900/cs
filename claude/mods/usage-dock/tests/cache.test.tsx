@@ -5,6 +5,7 @@ const BAND = {
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 10,
     bodyColumns: 160,
@@ -51,9 +52,9 @@ test('cache hit rate, last prompt and history', async ($, on) => {
     const ui = await $.ui.mount({ ...BAND, surface })
     const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
     expect(texts).toMatch(/cache 17%/)
-    expect(texts).toMatch(/✗1%/)
-    expect(texts).toMatch(/180k rewritten/)
-    expect(texts).toMatch(/●✗/)
+    expect(texts).not.toMatch(/last|gap|rewritten/)
+    // 2 prompts counted (first excluded): one place still empty, then hit, miss
+    expect(texts).toMatch(/·[ |]*●[ |]*●/)
     await ui.unmount()
   }
 })
