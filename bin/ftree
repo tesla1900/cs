@@ -278,9 +278,12 @@ def draw(scr, t):
         labels = [(" ✕ cancel ", "cancel")] if w >= 24 else [(" ✕ ", "cancel")]
     else:
         labels = [(" ⬆ files ", "files"), (" ⬆ folder ", "folder")] if w >= 48 else [(" ⬆ ", "files")] if w >= 24 else []
-    bx = w - 1 - sum(len(l) + 1 for l, _ in labels)
     msg, until = t.flash
-    if msg and time.time() < until:
+    showing = bool(msg) and time.time() < until
+    bx = w - 1 - sum(len(l) + 1 for l, _ in labels)
+    if showing and len(msg) + 1 > bx and not t.uploads:  # a message that would be cut: the buttons give way
+        labels, bx = [], w
+    if showing:
         put(scr, 0, 0, f" {msg}".ljust(bx), bx, style(10, curses.A_BOLD))
     elif t.working() and not (t.mdrag or t.confirm or t.drop):
         sprite(scr, 3 + len(name) + (2 if t.icons else 0), bx)
@@ -750,8 +753,9 @@ def watch_job(t, jid, label, dest=None):
                 return
             st, done = j.get("state"), False
             if dest is None:  # download
-                if st == "done":
-                    msg, done = f"✓ {label}  → {j.get('msg', '')}", True
+                if st == "done":  # the helper's path, home shortened to ~ so it fits the header
+                    where = re.sub(r"^(/home/[^/]+|/Users/[^/]+|[A-Za-z]:\\Users\\[^\\]+)", "~", j.get("msg", ""))
+                    msg, done = f"✓ saved → {where}", True
                 elif st == "error":
                     msg, done = f"✗ {label}: {j.get('msg', '')}", True
                 elif j.get("age", 0) > 120:
