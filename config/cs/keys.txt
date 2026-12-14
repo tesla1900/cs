@@ -22,7 +22,7 @@ Alt+/              this cheat sheet
 Alt+← ↑ ↓ →        move to pane
 Alt+Shift+arrows   resize pane (or drag border)
 Alt+z              zoom pane / unzoom
-Alt+v              paste clipboard picture into Claude
+Alt+v              paste copied picture / files
 Alt+n              new Claude pane beside
 Alt+s              new Claude pane below
 Alt+w              close pane (asks y/n)
@@ -104,7 +104,7 @@ Esc                 cancel upload
 b                  open in your own app
 D                  show in Finder / files
 drop files on tree  copy into the folder
-Alt+v              = Claude's Ctrl+V
+Alt+v              paste picture / copied files
 S / u / U          not needed locally
 
 ## Previews (vim / less)

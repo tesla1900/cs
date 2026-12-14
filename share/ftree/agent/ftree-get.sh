@@ -3,7 +3,8 @@
 #  - D in ftree (or in its previews) saves the file, or a folder as .zip, into your Downloads folder
 #  - files you drop onto ftree are uploaded to the folder you pick there, after you confirm here
 #  - u / U (or the buttons) in ftree open a file / folder picker here: what you choose is uploaded
-#  - Alt+V in cs sends the picture in your clipboard (screenshot, copied image) to your Claude prompt
+#  - Alt+V in cs sends what you copied to your Claude prompt: a picture (screenshot, copied image) or files
+#    copied in your file manager (PDF, Word, Markdown, ... up to 200 MB)
 # It reaches ftree through the ssh tunnel (LocalForward __PORT__ localhost:__PORT__). ssh starts it
 # (LocalCommand in ~/.ssh/config) and it stops by itself after 30 min without the tunnel.
 #   ftree-get            run in the foreground (Ctrl+C stops)
@@ -11,7 +12,8 @@
 #   ftree-get --stop     stop it                ftree-get --status   is it running?
 # Saves to $FTREE_DEST if set, else your Downloads folder. Log: ~/.cache/ftree-get/log
 # Never uploaded, even when dropped: ssh / gpg / cloud keys and credentials, .env files, browser profiles.
-VERSION=3
+VERSION=4
+CLIP_MAX_MB=200  # Alt+V: more than this in one go is refused (u in ftree has no limit)
 PORT=__PORT__
 TOKEN='__TOKEN__'
 FUSER='__USER__'
@@ -185,7 +187,8 @@ Folders leave out .env files, keys and credentials."
         curl -sf -H "X-Ftree-Token: $TOKEN" -H "X-Ftree-Job: $id" -H "X-Ftree-Kind: tgz" \
           -H "X-Ftree-Name: $(urlenc "$b")" -T - "$BASE/upload" >/dev/null || fail="$fail${fail:+, }$b"
     else
-      curl -sf -H "X-Ftree-Token: $TOKEN" -H "X-Ftree-Job: $id" -H "X-Ftree-Kind: file" \
+      # -g: a name like "report [1].pdf" is not a curl pattern
+      curl -sfg -H "X-Ftree-Token: $TOKEN" -H "X-Ftree-Job: $id" -H "X-Ftree-Kind: file" \
         -H "X-Ftree-Name: $(urlenc "$b")" -T "$p" "$BASE/upload" >/dev/null || fail="$fail${fail:+, }$b"
     fi
   done < "$list"
@@ -195,7 +198,7 @@ Folders leave out .env files, keys and credentials."
     notify ftree "Upload failed: $fail"
   else
     report "$id" done "${blocked:+never sent: $blocked}" >/dev/null
-    notify "Uploaded to $SERVER" "$n item(s) to $sdest"
+    [ -n "$QUIET" ] || notify "Uploaded to $SERVER" "$n item(s) to $sdest"
   fi
 }
 
@@ -213,15 +216,48 @@ pick() {  # job server-folder files|folder: u / U in ftree, the picker opens her
   PICKED=1 upload "$id" "$sdest" "$@"
 }
 
-is_image() { case "$1" in *.[Pp][Nn][Gg]|*.[Jj][Pp][Gg]|*.[Jj][Pp][Ee][Gg]|*.[Gg][Ii][Ff]|*.[Ww][Ee][Bb][Pp]) return 0 ;; esac; return 1; }
+clip_tool() {  # Linux: the clipboard's types in $types, get TYPE prints one; 1 no clipboard program
+  # Wayland, else X11 (the helper started from your desktop's terminal knows the display)
+  if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1; then
+    types=$(wl-paste --list-types 2>/dev/null); get() { wl-paste --no-newline --type "$1" 2>/dev/null; }
+  elif command -v xclip >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
+    types=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null); get() { xclip -selection clipboard -t "$1" -o 2>/dev/null; }
+  else
+    return 1
+  fi
+}
 
-clip_read() {  # file -> the clipboard picture into file (png) / prints the path of a copied image file;
+uri_paths() {  # text/uri-list -> local paths, one per line (%XX decoded)
+  tr -d '\r' | LC_ALL=C awk '/^file:/ {
+    sub(/^file:(\/\/[^\/]*)?/, ""); s = $0; o = ""
+    while ((i = index(s, "%")) > 0) {
+      a = index("0123456789abcdef", tolower(substr(s, i + 1, 1))) - 1
+      b = index("0123456789abcdef", tolower(substr(s, i + 2, 1))) - 1
+      if (length(s) < i + 2 || a < 0 || b < 0) { o = o substr(s, 1, i); s = substr(s, i + 1); continue }
+      o = o substr(s, 1, i - 1) sprintf("%c", a * 16 + b); s = substr(s, i + 3)
+    }
+    print o s }'
+}
+
+clip_files() {  # the files copied in Finder / the file manager, one path per line (nothing if there are none)
+  case "$OS" in
+    Darwin)
+      l=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); var out = [], items = $.NSPasteboard.generalPasteboard.pasteboardItems;
+        for (var i = 0; i < items.count; i++) { var s = items.objectAtIndex(i).stringForType("public.file-url");
+          if (!s.isNil()) { var p = $.NSURL.URLWithString(s).filePathURL.path; if (!p.isNil()) out.push(ObjC.unwrap(p)); } }
+        out.join("\n")' 2>/dev/null)
+      [ -n "$l" ] || l=$(osascript -e 'try' -e 'return POSIX path of (the clipboard as «class furl»)' -e 'end try' -e 'return ""' 2>/dev/null)
+      printf '%s\n' "$l" ;;
+    *)
+      clip_tool || return 0
+      if printf '%s\n' "$types" | grep -qx text/uri-list; then get text/uri-list | uri_paths; fi ;;
+  esac | while IFS= read -r p; do if [ -n "$p" ] && [ -e "$p" ]; then printf '%s\n' "$p"; fi; done
+}
+
+clip_read() {  # file -> the clipboard picture into file (png), or into file.<type> and prints that name;
   # 1 no picture, 2 no clipboard program
   case "$OS" in
     Darwin)
-      # an image file copied in Finder first (its clipboard also holds the file's icon as a picture)
-      f=$(osascript -e 'try' -e 'return POSIX path of (the clipboard as «class furl»)' -e 'end try' -e 'return ""' 2>/dev/null)
-      if [ -n "$f" ] && is_image "$f" && [ -f "$f" ]; then printf '%s' "$f"; return 0; fi
       r=$(osascript -e 'on run argv' -e 'try' -e 'set d to (the clipboard as «class PNGf»)' -e 'on error' \
             -e 'return "none"' -e 'end try' \
             -e 'set f to open for access (POSIX file (item 1 of argv)) with write permission' \
@@ -229,14 +265,7 @@ clip_read() {  # file -> the clipboard picture into file (png) / prints the path
       [ "$r" = png ] && return 0
       return 1 ;;
   esac
-  # Linux: Wayland, else X11 (the helper started from your desktop's terminal knows the display)
-  if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1; then
-    types=$(wl-paste --list-types 2>/dev/null); get() { wl-paste --no-newline --type "$1" 2>/dev/null; }
-  elif command -v xclip >/dev/null 2>&1 && [ -n "${DISPLAY:-}" ]; then
-    types=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null); get() { xclip -selection clipboard -t "$1" -o 2>/dev/null; }
-  else
-    return 2
-  fi
+  clip_tool || return 2
   for t in image/png image/jpeg image/webp image/gif; do
     printf '%s\n' "$types" | grep -qx "$t" || continue
     out=$1; [ "$t" = image/png ] || out="$1.${t#image/}"
@@ -244,17 +273,30 @@ clip_read() {  # file -> the clipboard picture into file (png) / prints the path
     [ "$out" = "$1" ] || printf '%s' "$out"
     return 0
   done
-  if printf '%s\n' "$types" | grep -qx text/uri-list; then  # an image file copied in the file manager
-    f=$(get text/uri-list | tr -d '\r' | grep '^file://' | head -n 1 | sed 's|^file://[^/]*||')
-    f=$(printf '%b' "$(printf '%s' "$f" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')")
-    [ -n "$f" ] && { printf '%s' "$f"; return 0; }
-  fi
   return 1
 }
 
-clip() {  # job server-folder: Alt+V in cs, the clipboard picture goes up
+clip() {  # job server-folder: Alt+V in cs, the copied files or the clipboard picture go up
   id=$1
   case $(report "$id" claim "") in *'"ok": true'*) ;; *) return 0 ;; esac
+  # copied files first: their clipboard can also hold the file's icon as a picture
+  list=$(clip_files)
+  if [ -n "$list" ]; then
+    oldifs=$IFS; IFS='
+'; set -f
+    set -- "$2" $list
+    IFS=$oldifs; set +f
+    sdest=$1; shift
+    for p in "$@"; do
+      if [ -d "$p" ]; then report "$id" error "folders can't be pasted: use U in ftree" >/dev/null; return; fi
+    done
+    mb=$(for p in "$@"; do wc -c < "$p"; done 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1048576 }')
+    if [ "$mb" -ge "$CLIP_MAX_MB" ]; then
+      report "$id" error "too big to paste ($mb MB, limit $CLIP_MAX_MB): use u in ftree" >/dev/null; return
+    fi
+    PICKED=1 QUIET=1 upload "$id" "$sdest" "$@"
+    return
+  fi
   tmp=$(mktemp "${TMPDIR:-/tmp}/ftree-clip.XXXXXX") || { report "$id" error "can't make a temp file" >/dev/null; return; }
   src=$(clip_read "$tmp"); rc=$?
   if [ $rc -eq 2 ]; then
@@ -264,14 +306,7 @@ clip() {  # job server-folder: Alt+V in cs, the clipboard picture goes up
   fi
   name="clip-$(date +%Y%m%d-%H%M%S)"
   if [ $rc -ne 0 ]; then rm -f "$tmp"; report "$id" error "no-image" >/dev/null; return; fi
-  if [ -z "$src" ]; then src=$tmp; name="$name.png"
-  else
-    case "$src" in "$tmp".*) name="$name.${src##*.}" ;;
-      *) if ! is_image "$src" || ! [ -f "$src" ]; then rm -f "$tmp"; report "$id" error "no-image" >/dev/null; return; fi
-         if is_blocked "$src"; then rm -f "$tmp"; report "$id" error "never sent: $(basename "$src")" >/dev/null; return; fi
-         name=$(basename "$src") ;;
-    esac
-  fi
+  if [ -z "$src" ]; then src=$tmp; name="$name.png"; else name="$name.${src##*.}"; fi
   report "$id" uploading "" >/dev/null
   if curl -sf -H "X-Ftree-Token: $TOKEN" -H "X-Ftree-Job: $id" -H "X-Ftree-Kind: file" \
       -H "X-Ftree-Name: $(urlenc "$name")" -T "$src" "$BASE/upload" >/dev/null; then
@@ -322,6 +357,7 @@ case "$1" in
     nohup sh "$0" --serve-bg >> "$STATE/log" 2>&1 < /dev/null &
     exit 0 ;;
   --serve-bg) serve bg ;;
+  --clip-files) clip_files ;;  # cs-paste in local mode (cs on your own laptop) asks this
   --stop)
     if running; then kill "$(cat "$PIDF")"; echo "ftree-get stopped"; else echo "ftree-get is not running"; fi ;;
   --status)
@@ -331,5 +367,5 @@ case "$1" in
     if running; then echo "ftree-get already runs in the background (ftree-get --stop first)"; exit 1; fi
     echo "ftree-get: waiting for ftree on localhost:$PORT, saving to $DEST (Ctrl+C stops)"
     serve fg ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

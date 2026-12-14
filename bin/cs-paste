@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""cs-paste <pane>: Alt+V in cs. Your computer's ftree-get helper reads the picture in your clipboard
-(a screenshot, a copied image, or a copied image file) and uploads it to ~/.cache/cs/paste/; its path
-is then pasted into the pane, where Claude Code attaches it as [Image #N].
-Pictures older than 7 days are deleted from ~/.cache/cs/paste/ on each use.
-Local mode (cs on your own laptop): Alt+V just sends Ctrl+V, Claude Code's own image paste."""
-import importlib.machinery, importlib.util, json, os, subprocess, sys, time, urllib.error, urllib.request
+"""cs-paste <pane>: Alt+V in cs. Your computer's ftree-get helper uploads what you copied to ~/.cache/cs/paste/:
+a picture (screenshot, copied image), or the files copied in your file manager (PDF, Word, Markdown, ...).
+The paths are then pasted into the pane: Claude Code attaches pictures as [Image #N] and reads the other files.
+Files older than 7 days are deleted from ~/.cache/cs/paste/ on each use.
+Local mode (cs on your own laptop): copied files are pasted as their own paths, nothing is uploaded; for anything
+else Alt+V sends Ctrl+V, Claude Code's own image paste."""
+import importlib.machinery, importlib.util, json, os, shlex, subprocess, sys, time, urllib.error, urllib.request
 
 BIN = os.path.dirname(os.path.realpath(__file__))
 AUDIO_BIN = os.path.join(BIN, "ftree-audio")
 DEST = os.path.expanduser("~/.cache/cs/paste")
 KEEP_DAYS = 7
-WAIT = 60  # seconds for the helper to read + upload
+WAIT = 60  # seconds without any progress from the helper
+FILES_V = 4  # first ftree-get version that sends copied files of any type (older: pictures only)
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 _spec = importlib.util.spec_from_loader("ftree_audio", importlib.machinery.SourceFileLoader("ftree_audio", AUDIO_BIN))
 audio = importlib.util.module_from_spec(_spec)
@@ -76,16 +79,44 @@ def clean_old():
             pass
 
 
-def paste(pane, path):
-    """As a (bracketed) paste, like a file dropped on the terminal: Claude Code turns it into [Image #N]."""
-    text = path.replace(" ", "\\ ") + " "
+def paste(pane, path, lead=""):
+    """As a (bracketed) paste, like a file dropped on the terminal: Claude Code turns a picture into [Image #N]."""
+    text = lead + (path.replace(" ", "\\ ") if path.lower().endswith(IMAGE_EXT) else shlex.quote(path)) + " "
     subprocess.run(["tmux", "set-buffer", "-b", "cs-paste", "--", text], check=True)
     subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", "cs-paste", "-t", pane], check=True)
 
 
+def paste_all(pane, paths):
+    """One paste per file, so pictures among them are still recognised."""
+    for i, p in enumerate(paths):
+        if i:
+            time.sleep(0.3)
+        # Claude Code drops the space after a picture's path
+        paste(pane, p, " " if i and paths[i - 1].lower().endswith(IMAGE_EXT) else "")
+
+
+def local_files():
+    """Local mode: the files copied in this computer's file manager (ftree-get's own clipboard code)."""
+    try:
+        r = subprocess.run(["sh", os.path.join(audio.AGENT_DIR, "ftree-get.sh"), "--clip-files"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    return [p for p in r.stdout.split("\n") if p]
+
+
+def helper_version(user):
+    """Version of the helper that answers Alt+V: the one this person connected last."""
+    vs = [h.get("v") for h in call("/status").get("helpers", []) if h.get("user") == user]
+    return int(vs[-1]) if vs and str(vs[-1]).isdigit() else 0
+
+
 def main():
     pane = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("TMUX_PANE", "")
-    if getattr(audio, "LOCAL", False):  # on your own laptop Claude Code reads the clipboard itself: its Ctrl+V
+    if getattr(audio, "LOCAL", False):  # on your own laptop Claude Code reads pictures itself: its Ctrl+V
+        files = local_files()
+        if files:
+            return paste_all(pane, files)
         subprocess.run(["tmux", "send-keys", "-t", pane, "C-v"], capture_output=True)
         return
     if pane:
@@ -102,25 +133,30 @@ def main():
         return say(pane, "Alt+V: your computer's helper is too old: press S in ftree and run the install again", 7000)
     if err:
         return say(pane, f"Alt+V: {err}", 6000)
-    jid, t0, shown = res["id"], time.time(), 0
+    jid, t0, shown, last = res["id"], time.time(), 0, None
     while time.time() - t0 < WAIT:
         time.sleep(0.2)
         j = call(f"/job?id={jid}")
         st = j.get("state")
-        if st == "done" and j.get("files"):
-            p = os.path.join(DEST, j["files"][0])
-            paste(pane, p)
-            return say(pane, f"📋 pasted {os.path.basename(p)}", 2500)
+        if (st, j.get("bytes")) != last:  # still moving: a big file may take minutes
+            last, t0 = (st, j.get("bytes")), time.time()
+        if st in ("done", "error") and j.get("files"):  # error: some files failed, the others are here
+            files, note = j["files"], j.get("msg")
+            paste_all(pane, [os.path.join(DEST, f) for f in files])
+            what = files[0] if len(files) == 1 else f"{len(files)} files"
+            return say(pane, f"📋 pasted {what}" + (f" · {note}" if note else ""), 6000 if note else 2500)
         if st in ("error", "cancelled") or j.get("error"):
             msg = j.get("msg") or j.get("error") or st
             if msg == "no-image":
-                msg = "no picture in your clipboard (copy a screenshot or an image first)"
+                msg = "no picture or file in your clipboard (copy one first)"
+                if helper_version(user) < FILES_V:
+                    msg = "no picture in your clipboard. For PDFs / docs / other files: press S in ftree, run the install again"
             elif msg.startswith("no-tool: "):
                 msg = msg[len("no-tool: "):]
             return say(pane, f"Alt+V: {msg}", 6000)
         if time.time() - shown > 1.5:  # display-message -d keeps it up until the next one
-            say(pane, "📋 getting the picture from your clipboard…" if st in ("waiting", "confirm")
-                else f"📋 uploading… {j.get('bytes', 0) // 1024} KB", 2000)
+            say(pane, "📋 getting your clipboard…" if st in ("waiting", "confirm")
+                else f"📋 uploading… {j.get('bytes', 0) // 1024:,} KB", 2000)
             shown = time.time()
     say(pane, "Alt+V: your computer didn't answer in time (is the ssh tunnel up?)", 6000)
 

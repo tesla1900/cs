@@ -3,7 +3,7 @@
 #
 #   ./install.sh --local                         your own laptop (macOS / Linux): single user, no ssh tunnel
 #   ./install.sh --server [--ssh-target u@host]  a shared server people ssh into (one tmux session per person,
-#                                                laptop helper for downloads / uploads / clipboard pictures)
+#                                                laptop helper for downloads / uploads / clipboard paste)
 # Options:
 #   --no-claude     leave ~/.claude alone (hooks, status line, usage-dock mod)
 #   --no-tmux-conf  leave ~/.tmux.conf alone

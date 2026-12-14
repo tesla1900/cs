@@ -31,7 +31,7 @@ cs runs in two modes:
 | `D` download | shows the file in Finder / file manager | saves to the laptop (helper or browser tab) |
 | drop files onto the tree | **copies** them into the folder | uploads from the laptop (helper) |
 | audio | player tab opens in your browser | player tab via the tunnel |
-| `Alt+V` picture paste | = Claude Code's own `Ctrl+V` | laptop clipboard → server → Claude |
+| `Alt+V` paste a picture or copied files (PDF, Word, Markdown, …) | picture: Claude Code's own `Ctrl+V`; files: their paths | laptop clipboard → server → Claude |
 | `S` / `u` / `U` laptop helper | not needed | install helper / upload pickers |
 
 ## Install

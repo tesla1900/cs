@@ -2,14 +2,16 @@
 #  - D in ftree (or in its previews) saves the file, or a folder as .zip, into your Downloads folder
 #  - files you drop onto ftree are uploaded to the folder you pick there, after you confirm here
 #  - u / U (or the buttons) in ftree open a file / folder picker here: what you choose is uploaded
-#  - Alt+V in cs sends the picture in your clipboard (screenshot, copied image) to your Claude prompt
+#  - Alt+V in cs sends what you copied to your Claude prompt: a picture (screenshot, copied image) or files
+#    copied in Explorer (PDF, Word, Markdown, ... up to 200 MB)
 # It reaches ftree through the ssh tunnel (LocalForward __PORT__ localhost:__PORT__). It starts at login
 # (Startup folder) and keeps waiting for the tunnel.
 #   ftree-get.ps1          run (one copy per user)        ftree-get.ps1 -Stop   stop it
 # Saves to $env:FTREE_DEST if set, else your Downloads folder. Log: %USERPROFILE%\.ftree\log.txt
 # Never uploaded, even when dropped: ssh / gpg / cloud keys and credentials, .env files, browser profiles.
 param([switch]$Stop)
-$Version = 3
+$Version = 4
+$ClipMaxMB = 200  # Alt+V: more than this in one go is refused (u in ftree has no limit)
 $Port = __PORT__
 $Token = '__TOKEN__'
 $FUser = '__USER__'
@@ -153,7 +155,7 @@ function PutFile($id, $kind, $name, $file) {
   $r.GetResponse().Close()
 }
 
-function Upload($id, $sdest, $paths, [switch]$Picked) {  # Picked: chosen in the picker here, no second question
+function Upload($id, $sdest, $paths, [switch]$Picked, [switch]$Quiet) {  # Picked: chosen in the picker here, no second question
   if (-not (Test-Path -LiteralPath $paths[0])) { return }  # dropped on another computer of yours
   if (-not $Picked -and (Report $id 'claim' '') -notmatch '"ok": true') { return }
   $ok = @(); $blocked = @(); $hasDir = $false
@@ -199,7 +201,7 @@ function Upload($id, $sdest, $paths, [switch]$Picked) {  # Picked: chosen in the
   } else {
     $note = if ($blocked) { "never sent: $($blocked -join ', ')" } else { '' }
     Report $id 'done' $note | Out-Null
-    Notify "Uploaded to $Server" "$($ok.Count) item(s) to $sdest"
+    if (-not $Quiet) { Notify "Uploaded to $Server" "$($ok.Count) item(s) to $sdest" }
   }
 }
 
@@ -227,24 +229,31 @@ function Pick($id, $sdest, $kind) {  # u / U in ftree: the picker opens here
   Upload $id $sdest $paths -Picked
 }
 
-function Clip($id) {  # Alt+V in cs: the picture in the clipboard (or a copied image file) goes up
+function Clip($id, $sdest) {  # Alt+V in cs: the copied files, or the picture in the clipboard, go up
   if ((Report $id 'claim' '') -notmatch '"ok": true') { return }
   $name = 'clip-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
   $tmp = $null; $src = $null
+  $files = @()
   try {
-    if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+    if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+      $files = @([System.Windows.Forms.Clipboard]::GetFileDropList() | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    }
+    if ($files.Count -gt 0) {
+      if (@($files | Where-Object { Test-Path -LiteralPath $_ -PathType Container }).Count -gt 0) {
+        Report $id 'error' "folders can't be pasted: use U in ftree" | Out-Null; return
+      }
+      $mb = [math]::Floor(($files | ForEach-Object { (Get-Item -LiteralPath $_ -Force).Length } | Measure-Object -Sum).Sum / 1MB)
+      if ($mb -ge $ClipMaxMB) {
+        Report $id 'error' "too big to paste ($mb MB, limit $ClipMaxMB): use u in ftree" | Out-Null; return
+      }
+    } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
       $img = [System.Windows.Forms.Clipboard]::GetImage()
       $tmp = Join-Path $env:TEMP ('ftree-clip-' + [guid]::NewGuid().ToString('N') + '.png')
       $img.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
       $src = $tmp; $name += '.png'
-    } elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
-      $f = @([System.Windows.Forms.Clipboard]::GetFileDropList()) | Select-Object -First 1
-      if ($f -and $f -match '\.(png|jpe?g|gif|webp)$' -and (Test-Path -LiteralPath $f -PathType Leaf)) {
-        if (IsBlocked $f) { Report $id 'error' "never sent: $(Split-Path $f -Leaf)" | Out-Null; return }
-        $src = $f; $name = Split-Path $f -Leaf
-      }
     }
   } catch { Report $id 'error' "clipboard: $($_.Exception.Message)" | Out-Null; return }
+  if ($files.Count -gt 0) { Upload $id $sdest $files -Picked -Quiet; return }
   if (-not $src) { Report $id 'error' 'no-image' | Out-Null; return }
   try {
     Report $id 'uploading' '' | Out-Null
@@ -267,7 +276,7 @@ while ($true) {
       if ($f[0] -eq 'download' -and $f.Count -ge 4) { Download $f[1] $f[2] $f[3] }
       elseif ($f[0] -eq 'upload' -and $f.Count -ge 4) { Upload $f[1] $f[2] @($f[3..($f.Count - 1)]) }
       elseif ($f[0] -eq 'pick' -and $f.Count -ge 4) { Pick $f[1] $f[2] $f[3] }
-      elseif ($f[0] -eq 'clip' -and $f.Count -ge 2) { Clip $f[1] }
+      elseif ($f[0] -eq 'clip' -and $f.Count -ge 3) { Clip $f[1] $f[2] }
     }
     $resp.Close()
   } catch {}
