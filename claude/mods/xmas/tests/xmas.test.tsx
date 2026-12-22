@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { ledgeOf, mounds } from '../hooks/drift'
+import { clip, ROWS, team, WIDTH } from '../hooks/santa'
 import { flakes } from '../hooks/sky'
 
 const BAND = {
@@ -64,5 +65,16 @@ test('falling flakes stay inside their area and spread out', async () => {
     const all = flakes(100, 20, f)
     expect(all.every(k => k.x >= 0 && k.x < 100 && k.y >= 0 && k.y < 20)).toBe(true)
     expect(new Set(all.map(k => k.x >> 2)).size > all.length / 2).toBe(true)
+  }
+})
+
+test('Santa is whole and clips cleanly at both edges', async () => {
+  for (let f = 0; f < 40; f++) {
+    const rows = team(f)
+    expect(rows).toHaveLength(ROWS)
+    for (const r of rows) {
+      expect(r.reduce((n, c) => n + c.text.length, 0)).toBe(WIDTH)
+      expect(clip(r, 5, 12).reduce((n, c) => n + c.text.length, 0)).toBe(7)
+    }
   }
 })

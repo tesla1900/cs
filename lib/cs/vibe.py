@@ -242,6 +242,16 @@ def equalizer(t, now, n=7):
 def fairy_lights(t, now, n=7):
     """Christmas: a string of bulbs in the equalizer's place; every third one is off, and that walks along."""
     step = int(now // 2)
+    fly = step % 45  # every 90 s Santa's team crosses the lights, right to left (the way the glyphs face)
+    if fly < 7:
+        x, out = n - 1 - 2 * fly, []
+        cells = {x + 2 * i: g for i, g in enumerate("🦌🦌🛷")}
+        i = 0
+        while i < n:
+            wide = i in cells and i + 1 < n
+            out.append(cells[i] if wide else " ")
+            i += 2 if wide else 1
+        return "".join(out)
     bulbs = ("pink", "amber", "mint", "cyan")
     return "".join(f"#[fg={mixh(t[bulbs[i % 4]], t['bg'], .65 if (i + step) % 3 == 0 else 0)}]●" for i in range(n))
 
@@ -501,6 +511,12 @@ TREE = [  # 13x15 Christmas tree; T star, G/D light and dark green, W snow, 0-3 
     "......T......", ".....TTT.....", "......G......", ".....WGG.....", "....GG0GD....", "...WGGGGDD...",
     ".....GGD.....", "....1GGGD....", "...WGGG2GD...", "..GGGGGGGDD..", "....GG3GD....", "...WGGGGG0...",
     "..G1GGGGGDD..", ".GGGGG2GGGDD.", ".....BBB....."]
+# Santa's sleigh and one reindeer, both flying right. R suit, W fur/beard, F skin, K dark, S sack, H sleigh, Y gold,
+# D/L deer coat, A antlers, N nose (red on the leader)
+SLEIGH = ["....W..........", "....RRR........", ".....RRRR......", ".SS..WWWWW.....", "SSSS.FFKF......", "SSSSSWWWWW.....",
+          "SSSSRRWWRRRRK..", "HHSSRRRRRR...HH", "HHHHHHHHHHHHHH.", ".HHHHHHHHHHHH..", "..Y...Y...Y...Y", "YYYYYYYYYYYYYY."]
+DEER = ["......A.A..", ".....AAAA..", ".......DDD.", "......DDKDN", ".....DDD.L.", "LDDDDDDD...", ".DDDDDDD...", ".DLLLLD...."]
+DEER_LEGS = (["DD.....DD..", "D.......DD."], [".DD...DD...", "..D...D...."], ["..DD.DD....", "...D.D....."], [".DD...DD...", ".D.....D..."])
 FONT = {  # 5x7 pixel letters for the splash logo
     "C": [".####", "#....", "#....", "#....", "#....", "#....", ".####"],
     "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
@@ -719,6 +735,53 @@ class Scene:
         self.mug_x = max(11, w - 29)
         self.frame, self.rained = 0, 0.0
 
+    SANTA_EVERY, SANTA_SPEED = 90.0, 7.0
+
+    def santa_at(self, now):
+        """(flight number, x of the sleigh's tail along the flight, reindeer) or None while nobody is flying."""
+        if not self.xmas:
+            return None
+        if not self.rain:  # the ~2 s intro: one quick pass, already on its way
+            return 0, int(now * 34) - 24, 2
+        n, t = divmod(now + self.SANTA_EVERY - 3, self.SANTA_EVERY)  # first one after 3 seconds
+        deer = 3 if self.w >= 90 else 2
+        x = int(t * self.SANTA_SPEED) - (17 + 12 * deer)
+        return (int(n), x, deer) if n >= 1 and x < self.w + 14 else None
+
+    def santa(self, cv, now):
+        at = self.santa_at(now)
+        if not at:
+            return
+        t, (n, x, deer) = self.t, at
+        left = self.rain and n % 2 == 0  # every other time he comes back the other way
+        base = max(1, int(self.H * .24) - 7) if self.rain else 1
+        pal = {"R": t["red"], "W": SNOW, "F": "#f0c09a", "K": "#241a18", "S": "#8a6240", "H": "#a3282f", "Y": t["amber"],
+               "D": "#9a6b45", "L": "#cfa57c", "A": "#d8c19a", "N": "#241a18"}
+        px = {}
+
+        def stamp(rows, x0, y0, last=False):
+            for j, row in enumerate(rows):
+                for i, ch in enumerate(row):
+                    if ch != ".":
+                        px[(x0 + i, y0 + j)] = t["red"] if ch == "N" and last else pal[ch]
+        wave = lambda d: int(round(1.6 * math.sin(now * 1.3 - d * .7)))  # the team rides a gentle wave, front first
+        y0 = base + wave(3)
+        for i in range(12, 17 + 12 * (deer - 1)):  # the rein, from Santa's hand to the leader's neck
+            px[(i, y0 + 6 + (wave(0) - wave(3)) * (i - 12) // (12 * deer))] = pal["Y"]
+        for d in range(deer):
+            dy = base + wave(deer - 1 - d)
+            stamp(DEER + DEER_LEGS[(int(now * 7) + d) % 4], 17 + 12 * d, dy, d == deer - 1)
+        stamp(SLEIGH, 0, y0)
+        for k in range(1, 15):  # stardust behind the sleigh, thinning out
+            if (int(now * 5) + k * 7) % 5 < 3 - k // 6:
+                px[(-k, y0 + 10 + (k * 5 + int(now * 3)) % 5 - 2 + k // 5)] = mixh(t["amber"], t["bg"], min(.8, k / 16))
+        for (i, y), c in px.items():
+            cv.put(self.w - 1 - x - i if left else x + i, y, c)
+
+    def delay(self, now):
+        """Seconds until the next frame; quicker while the cat walks or Santa flies."""
+        return min(self.cat.delay(), .14) if self.santa_at(now) else self.cat.delay()
+
     def moon(self, cv, now):
         t, w, H = self.t, self.w, self.H
         r = max(4, int(min(w, H) * .12))
@@ -773,6 +836,7 @@ class Scene:
                             if hsh % 100 < 30:
                                 col = (t["amber"], t["pink"], t["cyan"])[hsh % 3 if t["name"] == "arcade" else (0 if hsh % 5 else 1)]
                                 cv.put(x0 + i, ground - bh + 2 + j, mix(body, col, .85))
+        self.santa(cv, now)
         for y in range(ground, H):  # the sill
             for x in range(w):
                 cv.put(x, y, t["panel"] if y > ground else mixh(t["panel"], t["tint"], .5))
@@ -835,7 +899,7 @@ def run_scene(theme_name, seconds=None):
             t1 = time.time()
             cv.flush(tm.out)
             lag = time.time() - t1  # a slow link makes the write block: back off instead of queueing frames
-            delay = min(1.5, max(sc.cat.delay(), lag * 3))
+            delay = min(1.5, max(sc.delay(now), lag * 3))
             sc.step(now)
             if tm.key(delay) or (seconds and now > seconds):
                 return
@@ -1046,7 +1110,7 @@ def ask_christmas(who):
                 cv.flush(tm.out)
                 sc.step(now)
             try:
-                k = tm.key(sc.cat.delay() if show else 5)
+                k = tm.key(sc.delay(time.time() - t0) if show else 5)
             except KeyboardInterrupt:
                 return None
             if k in (b"y", b"Y"):
