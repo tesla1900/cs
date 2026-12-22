@@ -8,7 +8,7 @@
 #   cs go [who]           attach to your tmux session (after reconnecting)
 #   cs done [name]        close a session (no name = the one you are in)
 #   cs mode [noob|pro]    noob = [+ claude] [✕ claude] buttons top right (default); pro = keys only. No arg = show
-#   cs vibe [...]         look & motion: theme (dusk / arcade), motion (on / calm / off), idle scene — Alt+T in tmux
+#   cs vibe [...]         look & motion: theme (dusk / arcade / xmas), motion (on / calm / off), idle scene — Alt+T in tmux
 #                         cs vibe set theme arcade · cs vibe set motion calm · cs vibe set idle 10|off · cs vibe splash
 #
 # Outside tmux, cs asks who you are (type to filter the list); set CS_USER=<name> to skip the question.

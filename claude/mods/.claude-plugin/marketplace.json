@@ -2,6 +2,7 @@
   "name": "local-mods",
   "owner": { "name": "cs" },
   "plugins": [
-    { "name": "usage-dock", "source": "./usage-dock", "description": "Usage bars above the prompt" }
+    { "name": "usage-dock", "source": "./usage-dock", "description": "Usage bars above the prompt" },
+    { "name": "xmas", "source": "./xmas", "description": "Christmas look: snow, lights and a festive spinner" }
   ]
 }

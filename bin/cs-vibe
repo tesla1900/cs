@@ -8,7 +8,7 @@
   cs-vibe intro                 the intro cs plays on attach (only with motion on)
   cs-vibe apply [session|--all] push settings into tmux · ensure SESSION: first-run menu, then apply
   cs-vibe status-right SESSION [ACTIVITY ATTACHED LOCKED]   status-bar chunk tmux asks for every 2 s (sprite + clock; starts the idle scene)
-  cs-vibe install-vim           regenerate the vim colour schemes (lofi_dusk / lofi_arcade)
+  cs-vibe install-vim           regenerate the vim colour schemes (lofi_dusk / lofi_arcade / lofi_xmas)
 
 Settings are per person (tmux session claude-<name>), stored in ~/.config/cs/vibe/<name>.conf.
 Source of truth for colours and sprites: ~/.local/lib/cs/vibe.py.
@@ -76,20 +76,19 @@ def main():
         print(vibe.install_vim())
     elif cmd == "snapshot" and a[0] == "cat":  # dev: contact sheet of every cat pose
         t = vibe.theme(a[1])
-        W, ground = 21 * 11 + 2, 17
-        cv = vibe.Canvas(W, 9)
-        cv.fill(vibe.mix(t["bg"], t["violet"], .15))
-        for x in range(W):
-            cv.put(x, ground, t["panel"])
-        poses = [("sit", 0, -1, 0.0), ("sit", 0, -1, 1.0), ("sit", 0, 1, 0.0), ("down", 0, 1, 0.0)] + \
-                [("walk", ph, 1, ph * 2) for ph in range(4)] + [("walk", ph, -1, ph * 2) for ph in range(3)]
-        for i, (mode, ph, face, now) in enumerate(poses):
-            cat = vibe.Cat(2 + i * 21, 0, 999)
-            cat.mode, cat.phase, cat.face, cat.frame = mode, ph, face, int(now)
-            cat.draw(cv, t, ground, now)
+        poses = [("sit", 0, 0, -1), ("sit", 0, 2.6, 1), ("wash", 0, .1, -1), ("wash", 0, .5, -1), ("nap", 0, 1, -1),
+                 ("stretch", 0, .9, 1)] + [("walk", ph, ph * .14, 1) for ph in range(8)]
+        cv = vibe.Canvas(len(poses) * 26, 12)
+        cv.fill(vibe.mix(t["bg"], t["tint"], .15))
+        for x in range(cv.w):
+            cv.put(x, 23, t["panel"])
+        for i, (mode, ph, now, face) in enumerate(poses):
+            cat = vibe.Cat(2 + i * 26, 0, 999)
+            cat.mode, cat.phase, cat.since, cat.face = mode, ph, 0, face
+            cat.draw(cv, t, 23, now)
         scale = 7
         with open(a[2], "wb") as f:
-            f.write(b"P6 %d %d 255\n" % (W * scale, 18 * scale))
+            f.write(b"P6 %d %d 255\n" % (cv.w * scale, 24 * scale))
             for row in cv.px:
                 f.write(b"".join(bytes(int(v) for v in (vibe.rgb(c) if isinstance(c, str) else c)) * scale for c in row) * scale)
     elif cmd == "snapshot":  # dev: cs-vibe snapshot scene|splash THEME out.ppm  (view with ffmpeg -> png)

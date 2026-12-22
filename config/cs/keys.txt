@@ -64,7 +64,7 @@ cs mode noob|pro   buttons on / keys only
 ## Look & motion
 Alt+T              theme/motion/idle/mode
 Alt+L              lofi scene now
-cs vibe set theme X  dusk | arcade
+cs vibe set theme X  dusk | arcade | xmas
 cs vibe set motion X  on | calm | off
 cs vibe set idle X   minutes | off
 cs vibe splash     play the intro now
@@ -147,5 +147,6 @@ Ctrl+O             show full transcript
 Ctrl+G             edit prompt in $EDITOR
 Ctrl+V             paste image
 Ctrl+C             clear input (twice = quit)
+/plugin → xmas     Christmas look on / off
 cache 93%          prompt-cache hit, session
 ● ● ●  (below)     last 3 prompts: green hit (≥85%), red miss

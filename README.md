@@ -69,7 +69,7 @@ cs ls [--all]       # your tabs (all people's on a server)
 cs go               # reattach after closing the terminal / reconnecting
 cs done [name]      # close a tab
 cs mode noob|pro    # noob = [+ claude] [✕ claude] buttons top right; pro = keys only
-cs vibe             # look & motion: themes dusk / arcade, animations, idle scene
+cs vibe             # look & motion: themes dusk / arcade / xmas, animations, idle scene
 ```
 
 Press **Alt+/** in tmux (or `?` in the tree) for every key. Some of them:
@@ -94,7 +94,8 @@ config/         keys.txt (the Alt+/ sheet), vim preview config + colour schemes
 tmux/tmux.conf
 share/ftree/agent/   laptop helper (ftree-get) templates, served by ftree-audio in server mode
 ftree-setup/    one-step tunnel + helper setup people run on their laptop (server mode)
-claude/         settings template, status line, mods/usage-dock (local plugin marketplace)
+claude/         settings template, status line, mods/usage-dock and mods/xmas (local plugin marketplace;
+                xmas is off by default: `claude plugin install xmas@local-mods`)
 ```
 
 When you add or change a key, add it to `config/cs/keys.txt` in the same change.

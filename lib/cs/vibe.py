@@ -1,10 +1,10 @@
 """cs vibe — the shared look of the cs workspace: palettes, per-person settings, pixel sprites.
 
 Used by cs-vibe (CLI), ftree, ftree-render, cs-keys, cs-pick and the vim previews, so every tool
-draws from the same two palettes (dusk = muted neon, arcade = vivid synthwave).
+draws from the same palettes (dusk = muted neon, arcade = vivid synthwave, xmas = snowy Christmas night).
 
 Settings live per person in ~/.config/cs/vibe/<name>.conf (key=value lines) (name = tmux session claude-<name>):
-  theme  dusk | arcade        mode  on | calm | off  (calm = colours, no motion; off = no extras)
+  theme  dusk | arcade | xmas  mode  on | calm | off  (calm = colours, no motion; off = no extras)
   idle   minutes before the lofi scene appears, 0 = never
   level  noob | pro           (noob = [+ claude] [✕ claude] buttons top right; pro = keys only)
 """
@@ -22,7 +22,13 @@ THEMES = {
                    bg="#120f24", panel="#1d1838", line="#3d3270", fg="#efeaff", dim="#8c82c4",
                    pink="#ff4fb8", cyan="#29f0ff", violet="#a56bff", amber="#ffd23f", mint="#3dffa0",
                    red="#ff4d6d", blue="#4d8bff", orange="#ff8a3d"),
+    # the keys are roles, not hues: here "pink" (main accent) is berry red and "violet" (badge) is fir green
+    "xmas": dict(label="Christmas", blurb="snow, fir green, berry red",
+                 bg="#0f1d1c", panel="#182e2b", line="#2f5047", fg="#eef5ee", dim="#86a99b",
+                 pink="#ff8080", cyan="#a5e4f4", violet="#55c184", amber="#f6cd68", mint="#a4ebb0",
+                 red="#ff4545", blue="#86b6ea", orange="#f2a462", tint="#4a7fb0"),
 }
+SNOW = "#f4f9ff"
 DEFAULT_THEME = "dusk"
 COLOR_KEYS = ("bg", "panel", "line", "fg", "dim", "pink", "cyan", "violet", "amber", "mint", "red", "blue", "orange")
 DRIFT = ("violet", "pink", "amber", "mint", "cyan", "blue")  # the badge slowly walks through these
@@ -62,6 +68,7 @@ def theme(name):
     key = name if name in THEMES else DEFAULT_THEME
     t = dict(THEMES[key])
     t["name"] = key
+    t.setdefault("tint", t["violet"])  # what the pixel scene's sky, houses and cat are tinted with
     t["punct"] = mixh(t["fg"], t["dim"], 0.5)
     return t
 
@@ -224,6 +231,13 @@ def equalizer(t, now, n=7):
     return "".join(out)
 
 
+def fairy_lights(t, now, n=7):
+    """Christmas: a string of bulbs in the equalizer's place; every third one is off, and that walks along."""
+    step = int(now // 2)
+    bulbs = ("pink", "amber", "mint", "cyan")
+    return "".join(f"#[fg={mixh(t[bulbs[i % 4]], t['bg'], .65 if (i + step) % 3 == 0 else 0)}]●" for i in range(n))
+
+
 def maybe_lock(session, pr, activity, attached, locked):
     """Idle scene: tmux's own lock-after-time never fires here, so the status job (runs every few seconds
     while someone is attached) starts the scene itself once the session has had no input for `idle` minutes.
@@ -264,7 +278,7 @@ def status_right(session, activity="", attached="", locked="", attn=""):
         return f"#[bg={t['violet']},fg={t['bg']},bold] {clock} #[default]"
     acc = drift_color(t, now) if pr["mode"] == "on" else t["violet"]
     dither = "".join(f"#[fg={mixh(t['bg'], acc, f)},bg={t['bg']}]{ch}" for ch, f in (("░", .35), ("▒", .6), ("▓", .85)))
-    eq = (equalizer(t, now) + " ") if pr["mode"] == "on" else ""
+    eq = ((fairy_lights if t["name"] == "xmas" else equalizer)(t, now) + " ") if pr["mode"] == "on" else ""
     return f"{eq}{dither}#[fg={t['bg']},bg={acc},bold] {clock} #[default]"
 
 
@@ -473,118 +487,209 @@ class Term:
 
 
 # ---------------------------------------------------------------- pixel art
-CAT = {  # 14x12 sitting cat looking at the moon; K body, E eyes
-    "a": ["..K...K.......", "..KK.KK.......", "..KKKKK.......", "..KEKEK.......", "..KKKKK.......", "...KKK........",
-          "..KKKKK.......", ".KKKKKKK......", ".KKKKKKKK.....", ".KKKKKKKKK...K", ".KKKKKKKKKKKK.", "..KKKKKKKKKK.."],
-    "b": ["..K...K.......", "..KK.KK.......", "..KKKKK.......", "..KEKEK.......", "..KKKKK.......", "...KKK........",
-          "..KKKKK.......", ".KKKKKKK......", ".KKKKKKKK....K", ".KKKKKKKKK..KK", ".KKKKKKKKKKKK.", "..KKKKKKKKKK.."],
-}
 MUG = [("AAAAA.."), ("BBBBBBB"), ("BBBBB.B"), ("BBBBBBB"), (".BBBB..")]
 PLANT = ["..M.M..", ".MMMMM.", "..MMM..", "...M...", ".PPPPP.", "..PPP.."]
+TREE = [  # 13x15 Christmas tree; T star, G/D light and dark green, W snow, 0-3 bulbs, B trunk
+    "......T......", ".....TTT.....", "......G......", ".....WGG.....", "....GG0GD....", "...WGGGGDD...",
+    ".....GGD.....", "....1GGGD....", "...WGGG2GD...", "..GGGGGGGDD..", "....GG3GD....", "...WGGGGG0...",
+    "..G1GGGGGDD..", ".GGGGG2GGGDD.", ".....BBB....."]
 FONT = {  # 5x7 pixel letters for the splash logo
     "C": [".####", "#....", "#....", "#....", "#....", "#....", ".####"],
     "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
 }
 
 
-# Walking cat, side view facing right (flipped for left): 17x11 px, feet on row 10.
-CAT_W, CAT_H = 17, 11
-CAT_BODY = {0: "............K...K", 1: "............KKKKK", 2: "............KKKEK", 3: "..KKKKKKKKKKKKKKK",
-            4: ".KKKKKKKKKKKKKKK.", 5: ".KKKKKKKKKKKKKKK.", 6: "..KKKKKKKKKKKKK.."}
-CAT_TAIL = [[(0, 4), (0, 3), (0, 2), (1, 1)], [(0, 4), (0, 3), (1, 2), (2, 1)],
-            [(0, 4), (0, 3), (0, 2), (0, 1)], [(0, 4), (0, 3), (1, 2), (1, 1), (2, 0)]]
-TAIL_SEQ = (0, 1, 0, 2, 3, 2)
-# one foot-offset per phase: foot reaches forward (+1), passes under (0), pushes back (-1), then lifts and swings.
-# Three stance frames move the foot back 1 px each, matching the 1 px the body advances per frame, so it
-# doesn't slide; the diagonal pairs (front-near + back-far, front-far + back-near) are two phases apart, so
-# at least two feet are always down.
-STEP_OFF = (1, 0, -1, None)
-LEGS = (("BF", 4, 0, "S"), ("FF", 13, 2, "S"), ("BN", 2, 2, "K"), ("FN", 11, 0, "K"))  # name, x, phase lag, shade
-
-
-def cat_pixels(phase, tail, blink, stand):
-    """(x, y, kind) pixels of the walking cat; kinds K body, S far leg, R moonlit back, E eye. Drawn far legs
-    first, then the body, then the near legs."""
-    bob = 0 if stand else (1 if phase in (1, 3) else 0)  # body rises a pixel while the legs pass under it
-    body = []
-    for y, row in CAT_BODY.items():
-        for x, ch in enumerate(row):
-            if ch == "K":
-                body.append((x, y - bob, "R" if y == 3 and 3 <= x <= 11 else "K"))
-            elif ch == "E":
-                body.append((x, y - bob, "K" if blink else "E"))
-    body += [(x, y - bob, "K") for x, y in CAT_TAIL[tail]]
-
-    def leg(a, ph, kind):
-        top, off, out = 6 if bob else 7, None if stand else STEP_OFF[ph], []
-        out += [(a, y, kind) for y in range(top, 9)]
-        if off is None and not stand:  # swing: knee bent, paw lifted off the ground
-            return out + [(a + 1, 9, kind)]
-        off = off or 0
-        return out + [(a + (1 if off > 0 else 0), 9, kind), (a + off, 10, kind), (a + off + 1, 10, kind)]
-    far = [px for n, a, lag, k in LEGS if k == "S" for px in leg(a, (phase + lag) % 4, k)]
-    near = [px for n, a, lag, k in LEGS if k == "K" for px in leg(a, (phase + lag) % 4, k)]
-    return far + body + near
+# The sill cat. Kinds: K coat, S stripe / far leg, L light fur, P pink, E eye, B pupil or closed lid.
+CAT_W, CAT_H = 23, 14
+HEAD_FRONT = [".K.......K.", "KPK.....KPK", "KKKKSKSKKKK", "KKKKKKKKKKK", "KKEEKKKEEKK", "KKEEKKKEEKK", "KKKLLPLLKKK", ".KKKLLLKKK."]
+BODY_SIT = ["..KKLLLKK..", "..KKLLLKKK.", ".KKKLLLKKKK", ".SKKKLKKKKS", ".KKKKKKKKKK", ".KLLKLLKKK."]
+HEAD_SIDE = [".K...K...", "KPK.KPK..", "KKKSKSKK.", "KKKKKKKKK", "KKKEEKKEE", "KKKEEKKEE", "KKKKKLLPL", ".KKKKLLL."]
+BODY_SIDE = ["..KKSKKSKKK..", ".KKKSKKSKKKKK", "KKKKSKKSKKKKK", "KKKKKKKKKKKK.", ".KKLLLLLLKKK."]
+# A real cat's walk: each foot stays planted for 5 of 8 frames, sliding back 1 px per frame while the body goes
+# forward 1 px (so it never skates), then swings forward in 3; feet land hind, front, other hind, other front.
+GAIT = ((2, 0), (1, 0), (0, 0), (-1, 0), (-2, 0), (-1, 1), (0, 2), (1, 1))  # foot offset, lift
+LEGS = ((6, 4, "S"), (15, 6, "S"), (4, 0, "K"), (13, 2, "K"))  # hip x, phase lag, shade; far legs first
 
 
 class Cat:
-    """The sill cat: sits (tail swish, blinks), stands up, strolls to another spot, stands, sits down again.
-    Movement is per frame (1 px, one gait phase), so the feet match the ground whatever the frame rate."""
+    """Sits (breathes, looks around, slow blinks, tail curls), washes a paw, naps, stretches, strolls elsewhere.
+    Walking moves 1 px and one gait phase per frame, so the feet match the ground whatever the frame rate."""
+
+    DELAY = {"walk": .14, "wash": .2, "stretch": .16, "up": .12, "down": .12}
 
     def __init__(self, x, lo, hi):
         import random
         self.rnd = random.Random()
         self.x, self.lo, self.hi, self.face = x, lo, max(lo, hi), -1
-        self.mode, self.until, self.phase, self.frame, self.target = "sit", 5.0, 0, 0, x
+        self.phase, self.target = 0, x
+        self.go("sit", 0.0, 5.0)
 
-    def walking(self):
-        return self.mode == "walk"
+    def go(self, mode, now, secs=0.0):
+        self.mode, self.since, self.until = mode, now, now + secs
+
+    def delay(self):
+        """Seconds until the next frame: quick only while something moves quickly."""
+        return self.DELAY.get(self.mode, .33)
 
     def step(self, now):
-        self.frame += 1
-        if self.mode == "sit" and now >= self.until:
-            span = [x for x in range(self.lo, self.hi + 1) if abs(x - self.x) >= 12] or [self.lo, self.hi]
-            self.target = self.rnd.choice(span)
-            self.face = 1 if self.target > self.x else -1
-            self.mode, self.until = "up", now + .7
-        elif self.mode == "up" and now >= self.until:
-            self.mode, self.phase = "walk", 0
-        elif self.mode == "walk":
+        done, m = now >= self.until, self.mode
+        if m == "walk":
             self.x += self.face
-            self.phase = (self.phase + 1) % 4
+            self.phase = (self.phase + 1) % 8
             if (self.x - self.target) * self.face >= 0:
-                self.x, self.mode, self.until = self.target, "down", now + .9
-        elif self.mode == "down" and now >= self.until:
-            self.mode, self.until = "sit", now + self.rnd.uniform(7, 16)
+                self.x = self.target
+                self.go("down", now, .5)
+        elif not done:
+            return
+        elif m == "sit":
+            pick = self.rnd.random()
+            if pick < .3:
+                self.go("wash", now, self.rnd.uniform(3, 5))
+            elif pick < .48:
+                self.go("nap", now, self.rnd.uniform(14, 24))
+            else:
+                self.stroll(now, "up", .36)
+        elif m == "nap":
+            self.stroll(now, "stretch", 1.8)
+        elif m in ("up", "stretch"):
+            self.phase = 0
+            self.go("walk", now)
+        else:  # wash, down
+            self.go("sit", now, self.rnd.uniform(6, 13))
+
+    def stroll(self, now, first, secs):
+        span = [x for x in range(self.lo, self.hi + 1) if abs(x - self.x) >= 12] or [self.lo, self.hi]
+        self.target = self.rnd.choice(span)
+        self.face = 1 if self.target > self.x else -1
+        self.go(first, now, secs)
+
+    # every pose returns ({(x, y): kind}, hat anchor); y counts up from the ground as negative rows
+    @staticmethod
+    def stamp(px, rows, x, y):
+        for j, row in enumerate(rows):
+            for i, ch in enumerate(row):
+                if ch != ".":
+                    px[(x + i, y + j)] = ch
+
+    @staticmethod
+    def eyes(px, spots, y, look, shut):
+        for x in spots:
+            for i in (0, 1):
+                if shut:
+                    px[(x + i, y)], px[(x + i, y + 1)] = "K", "B"
+                elif i == look:
+                    px[(x + i, y)] = px[(x + i, y + 1)] = "B"
+
+    def sit_pose(self, now):
+        px, wash = {}, self.mode == "wash"
+        lift = 2.2 + 2.2 * math.sin(now * 1.3)  # the tail lies on the sill and its tip curls up and down
+        for k in range(8):
+            y = -1 - int(round(lift * (k / 7) ** 2))
+            for d in (0, 1) if k < 6 else (0,):
+                px[(10 + k, y - d)] = "L" if k > 5 else "K"
+        self.stamp(px, BODY_SIT, 1, -6)
+        breath = 1 if math.sin(now * 1.6) > .55 else 0
+        t = now - self.since
+        nod = int(t * 2.5) % 2 if wash else 0
+        hx, hy = (0, -13 + nod) if wash else (1, -14 + breath)
+        self.stamp(px, HEAD_FRONT, hx, hy)
+        shut = wash or now % 5.3 < .4 or 11 < now % 23 < 11.9  # quick blinks and now and then a slow one
+        self.eyes(px, (hx + 2, hx + 7), hy + 4, int(now / 2.7) * 7 % 3 % 2, shut)
+        if not wash and now % 7.9 < .35:  # ear flick
+            px.pop((hx + 9, hy), None)
+        if wash:  # front paw up at the mouth, tongue out on every other lick
+            for y in range(hy + 7, -3):
+                px[(3, y)] = px[(4, y)] = "K"
+            for x in (3, 4, 5):
+                px[(x, hy + 6 + nod)] = px[(x, hy + 7 + nod)] = "L"
+            if nod:
+                px[(hx + 5, hy + 7)] = "P"
+        return px, (hx, hy, "front")
+
+    def nap_pose(self, now):
+        px = {}
+        ry = 7.6 + .7 * math.sin(now * 1.1)  # slow breathing
+        for x in range(5, 21):
+            top = int(round(ry * math.sqrt(max(0, 1 - ((x - 12.5) / 8.2) ** 2))))
+            for y in range(1, top + 1):
+                px[(x, -y)] = "S" if x in (13, 16) and y > top - 3 else "K"
+        for x in range(9, 20):  # tail wrapped round the front
+            px[(x, -1)] = px[(x, -2)] = "S" if x > 11 else "L"
+        self.stamp(px, HEAD_FRONT, 0, -8)
+        self.eyes(px, (2, 7), -4, 0, True)
+        for k in (0, 1):  # little z's drifting up
+            f = (now * .35 + k * .5) % 1
+            zx, zy = 11 + int(f * 6), -13 - int(f * 9)
+            for i, j in ((0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (1, 2), (0, 3), (1, 3), (2, 3), (3, 3)):
+                px[(zx + (3 - i if self.face > 0 else i), zy + j)] = "Z"  # pre-mirrored where draw() flips
+        return px, (0, -8, "front")
+
+    def side_pose(self, now):
+        px, m, t = {}, self.mode, now - self.since
+        walk = m == "walk"
+        low = dip = 0
+        if m == "up":
+            low = 2 if t < .12 else 1 if t < .24 else 0
+        elif m == "down":
+            low = 0 if t < .16 else 1 if t < .32 else 2
+        elif m == "stretch":  # play bow: chest down, bottom up, then back
+            dip = int(round(4 * math.sin(math.pi * min(1, max(0, t / 1.8)))))
+        bob = 1 if walk and self.phase % 4 in (1, 2) else 0
+        body = -8 + low - bob
+        sag = lambda x: int(round(dip * max(0, min(1, (x - 5) / 9))))
+        for k in range(8):  # tail up in a soft S that sways with the steps
+            sway = math.sin((self.phase * math.pi / 4 if walk else now * 2) - k * .55) * k / 5
+            x = 3 - k * .25 + sway
+            for d in (0, 1):
+                px[(int(round(x)) + d, body + 1 - k)] = "L" if k > 5 else "K"
+        for n, (hip, lag, kind) in enumerate(LEGS):
+            off, up = GAIT[(self.phase + lag) % 8] if walk else (0, 0)
+            if dip and hip > 10:
+                off = dip // 2 + 1  # front paws reach out
+            top = body + 4 + sag(hip)
+            for y in range(top, -up):
+                f = (y - top) / max(1, -1 - up - top)
+                for d in (0, 1):
+                    px[(hip + int(round(off * f)) + d, y)] = kind
+            if kind == "K":
+                px[(hip + off, -1 - up)] = px[(hip + off + 1, -1 - up)] = "L"
+            if n == 1:  # the body goes over the far legs and under the near ones
+                for j, row in enumerate(BODY_SIDE):
+                    for i, ch in enumerate(row):
+                        if ch != ".":
+                            px[(3 + i, body + j + sag(3 + i))] = ch
+        nod = 1 if walk and self.phase % 4 == 3 else 0  # the head trails the body's bob a little
+        hx, hy = 13, min(-8, body - 4 + dip + nod)
+        self.stamp(px, HEAD_SIDE, hx, hy)
+        self.eyes(px, (hx + 3, hx + 7), hy + 4, 1, bool(dip > 1) or now % 5.3 < .3)
+        return px, (hx, hy, "side")
 
     def draw(self, cv, t, ground, now):
-        body = mixh(t["panel"], t["violet"], .55 if t["name"] == "dusk" else .45)
-        rim, far = mixh(body, t["fg"], .35), mixh(body, t["bg"], .28)
-        if self.mode == "sit":
-            frame = CAT["a" if int(now * 1.2) % 2 == 0 else "b"]
-            blink = int(now) % 7 == 0 and (now % 1) < .25
-            flip = self.face > 0
-            x0, y0 = self.x + 1, ground - len(frame)
-            cv.blit(frame, x0, y0, {"K": body, "E": body if blink else t["amber"]}, flip)
-            for i in (2, 6):  # moonlight on the ear tips
-                cv.put(x0 + (13 - i if flip else i), y0, rim)
-            return
-        walk = self.mode == "walk"
-        pal = {"K": body, "S": far, "R": rim, "E": t["amber"]}
-        for x, y, kind in cat_pixels(self.phase if walk else 1, TAIL_SEQ[(self.frame // 2) % 6] if walk else 0,
-                                     False, not walk):
-            cv.put(self.x + (x if self.face > 0 else CAT_W - 1 - x), ground - CAT_H + y, pal[kind])
+        coat = mixh(t["panel"], t["tint"], .62 if t["name"] == "dusk" else .55)
+        pal = {"K": coat, "S": mixh(coat, t["bg"], .35), "L": mixh(coat, t["fg"], .62), "P": mixh(t["pink"], coat, .2),
+               "E": t["amber"], "B": mixh(t["bg"], "#000000", .3), "W": SNOW, "H": t["red"], "Z": mixh(t["fg"], t["bg"], .35)}
+        pose = self.nap_pose if self.mode == "nap" else self.sit_pose if self.mode in ("sit", "wash") else self.side_pose
+        px, (hx, hy, view) = pose(now)
+        if t["name"] == "xmas":  # Santa hat, pompom flopping backwards
+            hat = [".HHHW", ".HHH.", "HHHHH", "WWWWW"] if view == "front" else ["WHHH.", ".HHH.", ".HHHH", ".WWWW"]
+            self.stamp(px, hat, hx + (3 if view == "front" else 0), hy - 2)
+        flip = self.face < 0 if view == "side" else self.face > 0
+        for (x, y), kind in px.items():
+            if y >= 0:
+                continue
+            cv.put(self.x + (CAT_W - 1 - x if flip else x), ground + y, pal[kind])
 
 
 class Scene:
     """A lofi night window: sky, moon (a striped sun in arcade), stars, skyline with flickering windows,
-    drifting clouds, rain, a sill with a cat, a steaming mug and a plant."""
+    drifting clouds, rain, a sill with a cat, a steaming mug and a plant. Christmas (xmas) has snow instead of
+    rain, white roofs, a lit tree instead of the plant and a hat on the cat."""
 
     def __init__(self, w, h, t, rain=True):
         import random
         self.w, self.h, self.H, self.t, self.rain = w, h, h * 2, t, rain
         r = random.Random(7)
-        top, low = t["bg"], mixh(t["panel"], t["violet"], .28 if t["name"] == "dusk" else .42)
+        top, low = t["bg"], mixh(t["panel"], t["tint"], .28 if t["name"] == "dusk" else .42)
         self.sky = [mixh(top, low, (y / max(self.H - 1, 1)) ** 1.5) for y in range(self.H)]
         self.stars = [(r.randrange(w), r.randrange(max(2, int(self.H * .55))), r.random() * 6.3, .8 + r.random() * 1.6)
                       for _ in range(max(6, w * self.H // 420))]
@@ -598,9 +703,13 @@ class Scene:
                 lst.append((x, bw, int(self.H * r.uniform(lo, hi))))
                 x += bw + r.randrange(0, 2)
         self.drops = [[r.randrange(w), r.randrange(self.H), 1 + r.randrange(2)] for _ in range(max(4, w * h // 420))]
-        self.cat = Cat(max(3, w - 19), 8, w - CAT_W - 1)
+        self.xmas = t["name"] == "xmas"
+        # x, y, fall speed (px/s), sway phase, brightness; positions come from the clock, so no state to step
+        self.flakes = [(r.randrange(w), r.randrange(self.H), 1.6 + r.random() * 2.6, r.random() * 6.3, r.choice((.4, .65, .9)))
+                       for _ in range(max(8, w * h // 180))] if self.xmas else []
+        self.cat = Cat(max(3, w - 21), 17 if self.xmas else 8, w - CAT_W - 1)
         self.mug_x = max(11, w - 29)
-        self.frame = 0
+        self.frame, self.rained = 0, 0.0
 
     def moon(self, cv, now):
         t, w, H = self.t, self.w, self.H
@@ -636,14 +745,18 @@ class Scene:
                 for x in range(x0 - rx, x0 + rx + 1):
                     if ((x - x0) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1 or \
                             ((x - x0 + rx * .45) / (rx * .55)) ** 2 + ((y - cy + ry * .8) / (ry * 1.3)) ** 2 <= 1:
-                        cv.put(x, y, mix(cv.get(x, y), t["violet"], .2))
+                        cv.put(x, y, mix(cv.get(x, y), t["tint"], .2))
         ground = H - 3
         for layer, blds, tint in ((0, self.far, .16), (1, self.near, .05)):
-            body = mixh(t["bg"], t["violet"], tint) if layer == 0 else mixh(t["bg"], "#000000", .35)
+            body = mixh(t["bg"], t["tint"], tint) if layer == 0 else mixh(t["bg"], "#000000", .35)
             for bi, (x0, bw, bh) in enumerate(blds):
                 for y in range(ground - bh, ground):
                     for x in range(x0, x0 + bw):
                         cv.put(x, y, body)
+                if self.xmas:  # snow on the roof, with an icicle here and there
+                    for x in range(x0, x0 + bw):
+                        for y in range(1 + (layer == 1 and (x * 7 + bi) % 5 == 0)):
+                            cv.put(x, ground - bh + y, mix(body, SNOW, .75 if layer else .3))
                 if layer == 1:
                     for j in range(0, bh - 3, 3):
                         for i in range(1, bw - 1, 2):
@@ -654,12 +767,21 @@ class Scene:
                                 cv.put(x0 + i, ground - bh + 2 + j, mix(body, col, .85))
         for y in range(ground, H):  # the sill
             for x in range(w):
-                cv.put(x, y, t["panel"] if y > ground else mixh(t["panel"], t["violet"], .5))
-        if self.rain:
+                cv.put(x, y, t["panel"] if y > ground else mixh(t["panel"], t["tint"], .5))
+        if self.xmas:
+            for x in range(w):  # snow lying on the sill
+                cv.put(x, ground, mix(t["panel"], SNOW, .8))
+        elif self.rain:
             for d in self.drops:
                 for k in range(2):
                     cv.put(d[0], d[1] - k, mix(cv.get(d[0], d[1] - k), t["cyan"], .5 - .2 * k))
-        cv.blit(PLANT, 2, ground - len(PLANT), {"M": t["mint"], "P": mixh(t["orange"], t["bg"], .55)})
+        if self.xmas:
+            pal = {"T": t["amber"], "G": "#2f8f5b", "D": "#1f6b45", "W": SNOW, "B": "#7a5138"}
+            for i, c in enumerate(("red", "amber", "cyan", "orange")):
+                pal[str(i)] = t[c] if (int(now) + i) % 4 else mixh(t[c], "#1f6b45", .7)
+            cv.blit(TREE, 2, ground - len(TREE), pal)
+        else:
+            cv.blit(PLANT, 2, ground - len(PLANT), {"M": t["mint"], "P": mixh(t["orange"], t["bg"], .55)})
         mx = self.mug_x
         cv.blit(MUG, mx, ground - len(MUG), {"A": mixh(t["amber"], t["bg"], .35), "B": mixh(t["pink"], t["bg"], .25)})
         for k in range(3):  # steam
@@ -667,10 +789,16 @@ class Scene:
             cv.put(mx + 1 + k + int(round(math.sin(now * 2 + k * 2.1))), sy, mix(cv.get(mx + 1 + k, sy), t["fg"], .35 - .05 * ((ground - len(MUG) - sy)) / 1.0))
         if show_cat:
             self.cat.draw(cv, t, ground, now)
+        for x, y, sp, ph, b in self.flakes:  # in front of everything
+            fx, fy = int(x + 1.6 * math.sin(now * .5 + ph)) % w, int(y + now * sp) % ground
+            cv.put(fx, fy, mix(cv.get(fx, fy), SNOW, b))
 
     def step(self, now=0.0):
         self.frame += 1
         self.cat.step(now)
+        if now and now - self.rained < .3:  # the cat may ask for quicker frames; the rain keeps its pace
+            return
+        self.rained = now
         for d in self.drops:
             d[1] += d[2] + 1
             if d[1] >= self.H - 3:
@@ -694,12 +822,12 @@ def run_scene(theme_name, seconds=None):
             now = time.time() - t0
             sc.draw(cv, now)
             cv.text(2, 0, time.strftime("%H:%M"), t["dim"])
-            msg = "♪ lofi · any key to wake"
+            msg = "❅ merry christmas · any key to wake ❅" if t["name"] == "xmas" else "♪ lofi · any key to wake"
             cv.text((w - len(msg)) // 2, h - 1, msg, t["dim"])
             t1 = time.time()
             cv.flush(tm.out)
             lag = time.time() - t1  # a slow link makes the write block: back off instead of queueing frames
-            delay = min(1.5, max(.2 if sc.cat.walking() else .33, lag * 3))
+            delay = min(1.5, max(sc.cat.delay(), lag * 3))
             sc.step(now)
             if tm.key(delay) or (seconds and now > seconds):
                 return
@@ -725,6 +853,9 @@ def draw_logo(cv, t, lx, ly, reveal):
                                 cv.put(x + 1, y + 1, mixh(t["bg"], t["violet"], .55))
                                 continue
                             col = mix(t["pink"], t["cyan"], (x - lx) / LOGO_W)
+                            if t["name"] == "xmas":  # red C, green S, snow on every upper edge
+                                top = dy == 0 and (j == 0 or FONT[ch][j - 1][i] != "#")
+                                col = rgb(SNOW if top else t["red"] if gi == 0 else t["violet"])
                             cv.put(x, y, mix(col, "#ffffff", .7) if reveal - (x - lx) < 3 else col)
 
 
@@ -751,7 +882,7 @@ def run_splash(theme_name):
             sc.draw(cv, now * 1.5)
             draw_logo(cv, t, lx, ly, min(1.0, max(0.0, (now - .15) / .55)) * (lw + 4))
             if now > .8:
-                cv.text((w - 15) // 2, h - 3, "claude sessions", t["fg"])
+                cv.text((w - 15) // 2, h - 3, "merry christmas" if t["name"] == "xmas" else "claude sessions", t["fg"])
             cv.flush(tm.out)
             if tm.key(.05) or now > 1.35:
                 return
@@ -811,16 +942,19 @@ def run_menu(session, first=False):
     with tm:
         while True:
             W, Hc = tm.size()
-            cw = max(30, min(38, (W - 5) // 2))
-            left, right = (card_lines(n, pr["theme"] == n, cw) for n in THEMES)
-            x0 = max(1, (W - (2 * cw + 2)) // 2)
+            names = list(THEMES)
+            vis = max(1, min(len(names), (W - 1) // 36))  # as many cards as fit; they scroll to keep the pick in view
+            cw = max(30, min(38, (W - 1) // vis - 2))
+            at = min(max(0, names.index(pr["theme"]) - vis + 1), len(names) - vis)
+            cards = [card_lines(n, pr["theme"] == n, cw) for n in names[at:at + vis]]
+            x0 = max(1, (W - (vis * (cw + 2) - 2)) // 2)
             o = ["\033[H\033[2J"]
             t = theme(pr["theme"])
             title = f"welcome{', ' + who if who else ''} — pick your look" if first else "look & motion"
             o.append(f"\033[2;{x0}H{fgc(t['violet'])}▐{bgc(t['violet'])}{fgc(t['bg'])}\033[1m {title} \033[0m{fgc(t['violet'])}▌\033[0m")
-            for i, (a, b) in enumerate(zip(left, right)):
-                o.append(f"\033[{4 + i};{x0}H{a}  {b}")
-            y = 4 + len(left) + 1
+            for i, row in enumerate(zip(*cards)):
+                o.append(f"\033[{4 + i};{x0}H{'  '.join(row)}")
+            y = 4 + len(cards[0]) + 1
 
             def choices(opts, cur, fmt):
                 return "   ".join((f"{fgc(t['pink'])}\033[1m‹ {fmt(v)} ›\033[0m" if v == cur else f"{fgc(t['dim'])}{fmt(v)}\033[0m") for v in opts)
@@ -831,7 +965,7 @@ def run_menu(session, first=False):
             o.append(f"\033[{y + 2};{x0}H{lab(2, 'Idle scene ')}  {choices(IDLE_CHOICES, pr['idle'], lambda v: 'off' if not v else f'{v} min')}")
             o.append(f"\033[{y + 3};{x0}H{lab(3, 'Mode       ')}  {choices(LEVELS, pr['level'], lambda v: v)}"
                      f"   {fgc(t['dim'])}noob = + claude / ✕ claude buttons · pro = keys only\033[0m")
-            hint = "←/→ change · ↑/↓ row · 1 2 theme · s splash · i scene · Enter keep · Esc undo"
+            hint = "←/→ change · ↑/↓ row · 1 2 3 theme · s splash · i scene · Enter keep · Esc undo"
             o.append(f"\033[{y + 5};{x0}H{fgc(t['dim'])}{hint[:W - x0 - 1]}\033[0m")
             if first:
                 o.append(f"\033[{y + 6};{x0}H{fgc(t['dim'])}change it any time: Alt+T in tmux, or  cs vibe\033[0m")
@@ -858,7 +992,7 @@ def run_menu(session, first=False):
                     sel = (sel - 1) % len(rows)
                 elif k in (b"\x1b[B", b"j", b"\t"):
                     sel = (sel + 1) % len(rows)
-                elif k in (b"1", b"2"):
+                elif k in (b"1", b"2", b"3"):
                     pr["theme"], sel = list(THEMES)[int(k) - 1], 0
                     live()
                 elif step:
