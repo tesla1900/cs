@@ -7,6 +7,7 @@ Settings live per person in ~/.config/cs/vibe/<name>.conf (key=value lines) (nam
   theme  dusk | arcade | xmas  mode  on | calm | off  (calm = colours, no motion; off = no extras)
   idle   minutes before the lofi scene appears, 0 = never
   level  noob | pro           (noob = [+ claude] [✕ claude] buttons top right; pro = keys only)
+  offer  year this person was last asked about the Christmas theme (asked once, 1 Dec - 5 Jan)
 """
 import math, os, sys, time
 
@@ -36,7 +37,7 @@ DRIFT_PERIOD = 240.0  # seconds for one full lap
 IDLE_CHOICES = (5, 10, 20, 0)
 MODES = ("on", "calm", "off")
 LEVELS = ("noob", "pro")  # noob is the default for everyone who never picked one
-DEFAULTS = {"theme": DEFAULT_THEME, "mode": "on", "idle": 5, "level": "noob"}
+DEFAULTS = {"theme": DEFAULT_THEME, "mode": "on", "idle": 5, "level": "noob", "offer": ""}
 
 # one place says what colour each kind of code token gets; the vim scheme, the rich/Pygments theme
 # and the preview cards in the menu are all generated from it
@@ -139,7 +140,7 @@ def save_prefs(who, d):
     os.makedirs(CONF, exist_ok=True)
     tmp = prefs_path(who) + ".tmp"
     with open(tmp, "w") as f:
-        f.write(f"theme={d['theme']}\nmode={d['mode']}\nidle={d['idle']}\nlevel={d.get('level', 'noob')}\nchosen={1 if d.get('chosen') else 0}\n")
+        f.write(f"theme={d['theme']}\nmode={d['mode']}\nidle={d['idle']}\nlevel={d.get('level', 'noob')}\noffer={d.get('offer', '')}\nchosen={1 if d.get('chosen') else 0}\n")
     os.replace(tmp, prefs_path(who))
 
 
@@ -1013,14 +1014,66 @@ def run_menu(session, first=False):
                     tm.out.write("\033[?1049h\033[?25l\033[?7l\033[2J")
 
 
+def season():
+    """The Christmas this belongs to ("2026" from 1 Dec 2026 to 5 Jan 2027), "" outside it."""
+    n = time.localtime()
+    return str(n.tm_year) if n.tm_mon == 12 else str(n.tm_year - 1) if n.tm_mon == 1 and n.tm_mday <= 5 else ""
+
+
+def ask_christmas(who):
+    """Asks once whether to switch to the Christmas theme, over a live preview. True / False, None = no answer."""
+    t = theme("xmas")
+    with Term() as tm:
+        size, t0 = None, time.time()
+        while True:
+            if tm.size() != size:
+                size = tm.size()
+                W, Hc = size
+                w, h = min(W - 2, 64), 14
+                show = W >= 50 and Hc >= 22
+                top = max(1, (Hc - (h + 6 if show else 5)) // 2)
+                if show:
+                    cv, sc = Canvas(w, h, (W - w) // 2, top - 1), Scene(w, h, t)
+                y = top + (h + 1 if show else 0)
+                lines = ((t["fg"], f"Hi {who}! Switch your cs to the Christmas theme?"), (t["dim"], "snow, fairy lights and a cat in a Santa hat"),
+                         None, (t["pink"], "Y  yes, please      N  no, keep mine"), (t["dim"], "change it any time with Alt+T"))
+                tm.out.write("\033[0m\033[2J" + "".join(
+                    f"\033[{y + i};{max(1, (W - len(l[1])) // 2 + 1)}H{fgc(l[0])}{l[1][:W - 1]}\033[0m" for i, l in enumerate(lines) if l))
+                tm.out.flush()
+            if show:
+                now = time.time() - t0
+                sc.draw(cv, now)
+                cv.flush(tm.out)
+                sc.step(now)
+            try:
+                k = tm.key(sc.cat.delay() if show else 5)
+            except KeyboardInterrupt:
+                return None
+            if k in (b"y", b"Y"):
+                return True
+            if k in (b"n", b"N", b"\x1b", b"q"):
+                return False
+
+
 def ensure(session):
     """cs calls this for every session start: first-time people choose a look, then it is applied."""
     who = person_from_session(session)
-    if who and not load_prefs(who)["chosen"] and sys.stdin.isatty() and sys.stdout.isatty():
+    first = not load_prefs(who)["chosen"]
+    if who and first and sys.stdin.isatty() and sys.stdout.isatty():
         try:
             run_menu(session, first=True)
         except OSError:
             pass
         pr = load_prefs(who)
         save_prefs(who, dict(pr, chosen=True))  # Esc on the first run keeps the default and doesn't ask again
+    pr, year = load_prefs(who), season()
+    if who and year and pr["offer"] != year and sys.stdin.isatty() and sys.stdout.isatty():
+        yes = False  # already on it, or just picked a look from the menu that includes it: nothing to ask
+        if pr["theme"] != "xmas" and not first:
+            try:
+                yes = ask_christmas(who)
+            except OSError:
+                yes = None
+        if yes is not None:
+            save_prefs(who, dict(pr, offer=year, theme="xmas" if yes else pr["theme"]))
     apply_session(session)

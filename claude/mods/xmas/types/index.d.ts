@@ -3,6 +3,6 @@ export type Ledge = number
 
 declare module 'claude-code' {
   interface PluginState {
-    xmas: { ledge: Ledge }
+    xmas: { ledge: Ledge; isOn: boolean }
   }
 }

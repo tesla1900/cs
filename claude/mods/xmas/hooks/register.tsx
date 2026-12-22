@@ -5,6 +5,10 @@ import type { Ledge } from '../types'
 import { drift, mounds, ROWS, SNOW } from './drift'
 
 const ledge = atom({ plugin: 'xmas', key: 'ledge' } as const, 0 as Ledge)
+const isOn = atom({ plugin: 'xmas', key: 'isOn' } as const, false)
+
+// Inside a cs tmux session the look follows that person's cs theme; anywhere else it is simply on.
+const THEME = 'if [ -n "$TMUX_PANE" ]; then tmux display-message -p -t "$TMUX_PANE" "#{@t_name}"; fi'
 
 const WORDS = [
   'Decking the halls', 'Wrapping presents', 'Checking the list twice', 'Baking gingerbread', 'Trimming the tree',
@@ -29,7 +33,20 @@ const TREE: [string, string][][] = [
 ]
 
 export const register: Register = on => {
-  on('ui.render', { component: 'Welcome' }, ($, e, next) => {
+  on('session.start', async ($, e, next) => {
+    const check = async () => {
+      const r = await $.process.run(['sh', '-c', THEME], { timeoutMs: 5000 }).catch(() => null)
+      const theme = r?.stdout.trim() ?? ''
+      const want = theme === '' || theme === 'xmas'
+      if (want !== (await read($, isOn))) await update($, isOn, () => want)
+    }
+    await check()
+    $.clock.every(30000, () => void check())
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     if (e.surface !== 'terminal') return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const p = e.props
@@ -56,12 +73,14 @@ export const register: Register = on => {
   })
 
   // Only the playful word changes; a message (retrying, compacting, ...) stays as the engine wrote it.
-  on('ui.render', { component: 'Spinner' }, ($, e, next) => {
+  on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     if (e.surface !== 'terminal' || e.props.message !== null) return next(e)
     return next({ ...e, props: { ...e.props, word: `❅ ${festive(e.props.word)}` } })
   })
 
-  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => {
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     if (e.surface !== 'terminal' || e.props.hasSurvey || e.props.bodyColumns < 20) return next(e)
     const { Client } = $.ui.resolve(e)
     const columns = Math.min(e.props.bodyColumns, 400)
@@ -70,7 +89,8 @@ export const register: Register = on => {
   })
 
   // The probe takes no room and draws nothing; it reports where the input box's top edge is (see probe.tsx).
-  on('ui.render', { component: 'BesidePrompt' }, ($, e, next) => {
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     if (e.surface !== 'terminal' || e.props.floatColumns < 10) return next(e)
     const { Box, Client } = $.ui.resolve(e)
     const width = Math.min(20, e.props.floatColumns)
@@ -90,19 +110,27 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Snow lying on the window's top edge and on the input box. It shows only in blank cells, so text always
+  // Snow falling behind the chat, and lying on the window's top edge and the input box. It shows only in blank cells, so text always
   // wins; the engine asks for it in the fullscreen layout alone, and not under reduced motion.
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
+    if (!(await read($, isOn))) return next(e)
     if (e.surface !== 'terminal' || e.props.rows < 15) return next(e)
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Client, Text } = $.ui.resolve(e)
     const { columns, rows } = e.props
     const up = await read($, ledge)
+    // flakes land above the bars and lights, never in the input box
+    const sky = rows - ROWS - (up > 0 ? up + 2 : 10)
 
     return (
       <Box width={columns} height={rows}>
         <Box position="absolute" top={0} left={0} flexDirection="column" height={ROWS}>
           {drift(columns).map(line => <Text color={SNOW} wrap="truncate-end">{line}</Text>)}
         </Box>
+        {sky > 1 && (
+          <Box position="absolute" top={ROWS} left={0} width={columns} height={sky}>
+            <Client key="sky" module="./sky.tsx" width={columns} height={sky} props={{ columns, rows: sky }} />
+          </Box>
+        )}
         {up > 0 && up < rows - ROWS && (
           <Box position="absolute" top={rows - up} left={0} height={1}>
             <Text color={SNOW} wrap="truncate-end">{mounds(columns)}</Text>
