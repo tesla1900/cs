@@ -1,1 +1,1 @@
-{ "name": "xmas", "version": "0.1.0", "description": "Christmas look: snowy welcome, festive spinner, a row of snow and lights above the prompt" }
+{ "name": "xmas", "version": "0.2.0", "description": "Christmas look: snowy welcome, festive spinner, a row of snow and lights above the prompt, snow lying on the window and the input box", "types": "./types/index.d.ts" }

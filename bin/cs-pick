@@ -8,7 +8,7 @@ import os, re, sys, termios, tty
 sys.path.insert(0, os.path.expanduser("~/.local/lib/cs"))
 import vibe
 
-T = vibe.theme(vibe.DEFAULT_THEME)  # nobody is known yet at this point, so the default look
+T = vibe.theme(vibe.load_prefs("")["theme"])  # nobody is known yet: vibe/_default.conf, else the default look
 PINK, DIMC, SELC = vibe.fgc(T["pink"]), vibe.fgc(T["dim"]), vibe.fgc(T["pink"]) + vibe.bgc(T["line"]) + "\x1b[1m"
 
 PROMPT = 'cs: who are you? '

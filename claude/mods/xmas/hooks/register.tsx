@@ -1,6 +1,10 @@
+import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import { drift, ROWS, SNOW } from './drift'
+import type { Ledge } from '../types'
+import { drift, mounds, ROWS, SNOW } from './drift'
+
+const ledge = atom({ plugin: 'xmas', key: 'ledge' } as const, 0 as Ledge)
 
 const WORDS = [
   'Decking the halls', 'Wrapping presents', 'Checking the list twice', 'Baking gingerbread', 'Trimming the tree',
@@ -65,15 +69,45 @@ export const register: Register = on => {
     return <Client key="snow" module="./snow.tsx" props={{ columns }} width={columns} height={1} />
   })
 
-  // Snow lying on the top edge of the window. It shows only in blank cells, so text always wins;
-  // the engine asks for it in the fullscreen layout alone, and not under reduced motion.
-  on('ui.render', { component: 'Underlay' }, ($, e, next) => {
-    if (e.surface !== 'terminal' || e.props.rows < 15) return next(e)
-    const { Box, Text } = $.ui.resolve(e)
+  // The probe takes no room and draws nothing; it reports where the input box's top edge is (see probe.tsx).
+  on('ui.render', { component: 'BesidePrompt' }, ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.floatColumns < 10) return next(e)
+    const { Box, Client } = $.ui.resolve(e)
+    const width = Math.min(20, e.props.floatColumns)
 
     return (
-      <Box flexDirection="column" height={ROWS}>
-        {drift(e.props.columns).map(line => <Text color={SNOW} wrap="truncate-end">{line}</Text>)}
+      <Box width={0} height={1}>
+        <Box position="absolute" right={0} bottom={0} width={width} height={20}>
+          <Client key="probe" module="./probe.tsx" width={width} height={20} />
+        </Box>
+      </Box>
+    )
+  })
+
+  on('ui.message', async ($, e, next) => {
+    const at = (e.data as { ledge?: unknown } | null)?.ledge
+    if (typeof at === 'number' && at !== (await read($, ledge))) await update($, ledge, () => at)
+    return next(e)
+  })
+
+  // Snow lying on the window's top edge and on the input box. It shows only in blank cells, so text always
+  // wins; the engine asks for it in the fullscreen layout alone, and not under reduced motion.
+  on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
+    if (e.surface !== 'terminal' || e.props.rows < 15) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const { columns, rows } = e.props
+    const up = await read($, ledge)
+
+    return (
+      <Box width={columns} height={rows}>
+        <Box position="absolute" top={0} left={0} flexDirection="column" height={ROWS}>
+          {drift(columns).map(line => <Text color={SNOW} wrap="truncate-end">{line}</Text>)}
+        </Box>
+        {up > 0 && up < rows - ROWS && (
+          <Box position="absolute" top={rows - up} left={0} height={1}>
+            <Text color={SNOW} wrap="truncate-end">{mounds(columns)}</Text>
+          </Box>
+        )}
       </Box>
     )
   })

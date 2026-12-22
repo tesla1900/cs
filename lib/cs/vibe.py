@@ -199,7 +199,14 @@ def apply_session(session):
     cmd += ["set-option", "-t", target, "@t_name", t["name"], ";",
             "set-option", "-t", target, "status-interval", "2" if pr["mode"] == "on" else "15", ";",
             "set-option", "-t", target, "lock-after-time", "0", ";",  # idle is watched by maybe_lock(), see below
-            "set-option", "-t", target, "lock-command", f"{BIN} scene", ";",
+            "set-option", "-t", target, "lock-command",
+            f"{BIN} scene --session {session}", ";"]  # tmux runs it outside the session, so it must be told whose it is
+    # popup styles are read without the session's @t_* values, so every window gets the real colours
+    r = tmux("list-windows", "-t", f"={session}", "-F", "#{window_id}")
+    for w in (r.stdout.split() if r else []):
+        cmd += ["set-option", "-w", "-t", w, "popup-style", f"bg={t['bg']},fg={t['fg']}", ";",
+                "set-option", "-w", "-t", w, "popup-border-style", f"fg={t['violet']}", ";"]
+    cmd += [
             "refresh-client", "-S"]
     tmux(*cmd)
 
