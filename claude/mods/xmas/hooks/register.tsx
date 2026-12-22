@@ -131,11 +131,6 @@ export const register: Register = on => {
             <Client key="sky" module="./sky.tsx" width={columns} height={sky} props={{ columns, rows: sky }} />
           </Box>
         )}
-        {sky > 12 && columns > 30 && (
-          <Box position="absolute" top={ROWS + 1} left={0} width={columns} height={7}>
-            <Client key="santa" module="./santa.tsx" width={columns} height={7} props={{ columns }} />
-          </Box>
-        )}
         {up > 0 && up < rows - ROWS && (
           <Box position="absolute" top={rows - up} left={0} height={1}>
             <Text color={SNOW} wrap="truncate-end">{mounds(columns)}</Text>

@@ -4,7 +4,15 @@ import type { ClientSurface } from 'claude-code'
 // movement each: a handful of bytes per frame over ssh. Holds still under reduced motion or out of focus.
 const FLAKES = ['❅', '·', '❆', '*', '·']
 const BULBS = ['red', 'yellow', 'green', 'cyan']
-const FRAME_MS = 1500
+const TICK_MS = 150
+const TICKS_PER_FRAME = 10
+
+// Now and then Santa's team crosses the row, right to left (the way the glyphs face), one cell a tick. This row
+// belongs to the mod, so unlike anything drawn behind the chat he is never cut up by text.
+const TEAM = ['🦌', '🦌', '🦌', '🛷', '🎅']
+const TRAIL = 6
+const FIRST = 60 // ticks before the first flight (~9 s)
+const EVERY = 1000 // ticks between two take-offs (~2.5 min)
 
 type Cell = { ch: string; color?: string; dim?: boolean }
 
@@ -24,20 +32,52 @@ export function rowAt(columns: number, frame: number): Cell[] {
   return row
 }
 
-export default function Snow(props: { columns: number }, surface: ClientSurface<number>) {
+// The row with the team's front at column `x`; a glyph is two cells wide and shows only when all of it fits.
+export function withTeam(row: Cell[], x: number): Cell[] {
+  const out = [...row]
+  const put = (at: number, cell: Cell) => {
+    if (at >= 0 && at < out.length) out[at] = cell
+  }
+  const end = x + TEAM.length * 2
+  for (let i = x - 1; i <= end + TRAIL; i++) put(i, { ch: ' ' }) // clear sky around them
+  TEAM.forEach((ch, i) => {
+    const at = x + i * 2
+    if (at < 0 || at + 1 >= out.length) return
+    put(at, { ch })
+    put(at + 1, { ch: '' })
+  })
+  for (let i = 1; i <= TRAIL; i += 2) put(end + i, { ch: i < 4 ? '*' : '·', color: 'yellow', dim: i > 2 })
+  return out
+}
+
+type State = { frame: number; x: number | null }
+
+export default function Snow(props: { columns: number }, surface: ClientSurface<State>) {
   const { Box, Text } = surface.elements
   if (surface.state === undefined) {
-    let frame = 0
-    surface.setState(0)
-    surface.every(FRAME_MS, () => {
-      if (surface.isWindowFocused && !surface.isMotionReduced) surface.setState(++frame)
+    let ticks = 0
+    let wasFlying = false
+    surface.setState({ frame: 0, x: null })
+    surface.every(TICK_MS, () => {
+      if (!surface.isWindowFocused || surface.isMotionReduced) return
+      ticks++
+      const flown = (ticks - FIRST) % EVERY
+      const x = surface.columns - flown
+      const isFlying = ticks >= FIRST && x > -(TEAM.length * 2 + TRAIL)
+      if (isFlying || wasFlying || ticks % TICKS_PER_FRAME === 0) {
+        surface.setState({ frame: Math.floor(ticks / TICKS_PER_FRAME), x: isFlying ? x : null })
+      }
+      wasFlying = isFlying
     })
   }
-  const cells = rowAt(props.columns, surface.state ?? 0)
+  const { frame, x } = surface.state ?? { frame: 0, x: null }
+  const snow = rowAt(props.columns, frame)
+  const cells = x === null ? snow : withTeam(snow, x)
   // runs of blanks are one string, so the tree stays small
   const parts: any[] = []
   let blanks = ''
   for (const c of cells) {
+    if (c.ch === '') continue // the second half of a wide glyph
     if (c.ch === ' ') {
       blanks += ' '
       continue

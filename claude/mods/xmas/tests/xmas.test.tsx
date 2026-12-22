@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
 import { ledgeOf, mounds } from '../hooks/drift'
-import { clip, ROWS, team, WIDTH } from '../hooks/santa'
 import { flakes } from '../hooks/sky'
+import { rowAt, withTeam } from '../hooks/snow'
 
 const BAND = {
   plugin: 'xmas', surface: 'terminal', component: 'AbovePrompt',
@@ -68,13 +68,12 @@ test('falling flakes stay inside their area and spread out', async () => {
   }
 })
 
-test('Santa is whole and clips cleanly at both edges', async () => {
-  for (let f = 0; f < 40; f++) {
-    const rows = team(f)
-    expect(rows).toHaveLength(ROWS)
-    for (const r of rows) {
-      expect(r.reduce((n, c) => n + c.text.length, 0)).toBe(WIDTH)
-      expect(clip(r, 5, 12).reduce((n, c) => n + c.text.length, 0)).toBe(7)
-    }
+test('Santa crosses the row without changing its width', async () => {
+  for (let x = 80; x > -20; x--) {
+    const row = withTeam(rowAt(80, 3), x)
+    expect(row).toHaveLength(80)
+    // every wide glyph is followed by its empty second half, so the row stays 80 columns
+    expect(row.every((c, i) => (c.ch.length === 2) === (row[i + 1]?.ch === ''))).toBe(true)
   }
+  expect(withTeam(rowAt(80, 3), 30).filter(c => c.ch.length === 2)).toHaveLength(5)
 })
