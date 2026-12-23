@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""ansi2html.py CAPTURE.ansi OUT.html COLS ROWS TITLE — tmux capture-pane -e output -> framed terminal HTML."""
+"""ansi2html.py CAPTURE.ansi OUT.html COLS ROWS TITLE FONT_DIR [BG] — tmux capture-pane -e output -> framed terminal HTML."""
 import html, sys, unicodedata
 
 src, out, COLS, ROWS, TITLE = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 FONT_DIR = sys.argv[6]
-DEF_FG, DEF_BG = "#d3d6ee", "#1b1c2e"
+DEF_FG, DEF_BG = "#d3d6ee", sys.argv[7] if len(sys.argv) > 7 else "#1b1c2e"
 CW, CH, FS = 9, 19, 15  # cell px, font px
 
 BASE16 = ["#1b1c2e", "#e5788f", "#8fdcb4", "#e8c07d", "#86a8f0", "#e892c4", "#7fd6e6", "#d3d6ee",
@@ -111,7 +111,8 @@ def cell_html(ch, st, w):
     return f'<span style="{style}">{html.escape(ch) if ch.strip() else "&nbsp;"}</span>'
 
 
-rows = parse(open(src, encoding="utf-8", errors="replace").read())
+# not in JetBrains Mono Nerd Font: its nearest look-alikes
+rows = parse(open(src, encoding="utf-8", errors="replace").read().replace("⧉", "\uf0c5").replace("⏵", "▶"))
 body = []
 for cells in rows:
     parts, used = [], 0

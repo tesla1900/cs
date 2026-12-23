@@ -15,10 +15,11 @@ colours files by git status (**M** modified, **U** new) and marks folders with a
 |---|---|
 | ![Markdown preview](docs/screenshots/markdown.png) **Enter on Markdown / HTML**: rendered preview (`e` = source in vim) | ![Picture preview](docs/screenshots/image.png) **Enter on a picture**: shown in the terminal, sharp in kitty / ghostty |
 | ![Live log viewer](docs/screenshots/logs.png) **Enter on a log**: live viewer that follows new lines, search, wrap | ![Cheat sheet](docs/screenshots/cheatsheet.png) **Alt+/**: every key on one sheet |
-| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: two themes, animations, idle scene, noob / pro buttons | ![Lofi idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel lofi scene (the cat walks) |
+| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: three themes, animations, idle scene, noob / pro buttons | ![Christmas idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene (the cat walks, Santa flies by) |
 | ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme | Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. |
 
-<sub>The screenshots use a made-up demo project; the Claude pane is shown empty.</sub>
+<sub>The screenshots use a made-up demo project and the Christmas theme (`cs vibe set theme xmas`; the default is Lofi Dusk).
+Retake them with `tools/screenshots.sh`.</sub>
 
 ## Local vs server
 
