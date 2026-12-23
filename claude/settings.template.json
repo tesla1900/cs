@@ -18,7 +18,7 @@
     ]
   },
   "statusLine": { "type": "command", "command": "bash __CLAUDE_DIR__/statusline-command.sh" },
-  "enabledPlugins": { "usage-dock@local-mods": true },
+  "enabledPlugins": { "usage-dock@local-mods": true, "copy-buttons@local-mods": true },
   "extraKnownMarketplaces": {
     "local-mods": { "source": { "source": "directory", "path": "__MODS_DIR__" } }
   },

@@ -3,6 +3,7 @@
   "owner": { "name": "cs" },
   "plugins": [
     { "name": "usage-dock", "source": "./usage-dock", "description": "Usage bars above the prompt" },
+    { "name": "copy-buttons", "source": "./copy-buttons", "description": "Click-to-copy button under code blocks and links" },
     { "name": "xmas", "source": "./xmas", "description": "Christmas look: snow, lights and a festive spinner" }
   ]
 }

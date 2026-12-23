@@ -57,7 +57,12 @@ case "$cmd" in
     base=$name; n=2  # second session in the same folder gets name-2, name-3, ...
     while tmux list-windows -t "=$SESSION" -F '#W' | grep -qxF -- "$name"; do name=$base-$((n++)); done
     win=$(tmux new-window -d -P -F '#{window_id}' -t "=$SESSION:" -n "$name" -c "$dir" "ftree; exec \$SHELL")
-    tmux split-window -t "$win" -h -l 62% -c "$dir" "claude; exec \$SHELL"
+    if [[ -z "${TMUX:-}" ]] && read -r rows cols < <(stty size 2>/dev/null </dev/tty) && ((cols > 0 && rows > 1)); then
+      # nobody attached yet = an 80-column window, which tmux stretches on attach (tree 30 -> 85 of 189 columns):
+      # give it this terminal's size before splitting, then let tmux size it by itself again
+      tmux resize-window -t "$win" -x "$cols" -y "$((rows - 1))" \; set-option -wu -t "$win" window-size
+    fi
+    "$HOME/.local/bin/cs-btn" split "$win" "$dir"
     if [[ -n "${TMUX:-}" ]]; then tmux select-window -t "$win"
     else vibe_intro; tmux select-window -t "$win" \; attach -t "=$SESSION"; fi
     ;;

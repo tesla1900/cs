@@ -5,7 +5,7 @@
 #   ./install.sh --server [--ssh-target u@host]  a shared server people ssh into (one tmux session per person,
 #                                                laptop helper for downloads / uploads / clipboard paste)
 # Options:
-#   --no-claude     leave ~/.claude alone (hooks, status line, usage-dock mod)
+#   --no-claude     leave ~/.claude alone (hooks, status line, usage-dock + copy-buttons mods)
 #   --no-tmux-conf  leave ~/.tmux.conf alone
 #   --dry-run       show what would change, change nothing
 #
@@ -153,7 +153,7 @@ if [ -n "${PKGS# }" ]; then
   fi
 fi
 
-# ---------- 5. Claude Code: attention hooks, status line, usage-dock mod ----------
+# ---------- 5. Claude Code: attention hooks, status line, usage-dock + copy-buttons mods ----------
 if [ $CLAUDE = 1 ]; then
   put "$REPO/claude/statusline-command.sh" "$CLAUDE_DIR/statusline-command.sh" 755
   if [ $DRY = 0 ]; then
@@ -190,9 +190,9 @@ for k, v in tpl.items():  # plain preferences: only where you have none
     if k not in ("hooks", "statusLine", "enabledPlugins", "extraKnownMarketplaces"):
         new.setdefault(k, v)
 if new == cur:
-    print(f"\033[32m✓\033[0m {path}: already has the cs hooks / status line / usage-dock")
+    print(f"\033[32m✓\033[0m {path}: already has the cs hooks / status line / mods")
 elif dry:
-    print(f"  would: update {path} (cs hooks, status line, usage-dock mod)")
+    print(f"  would: update {path} (cs hooks, status line, usage-dock + copy-buttons mods)")
 else:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     existed = os.path.exists(path)
@@ -202,7 +202,7 @@ else:
     with open(tmp, "w") as f:
         json.dump(new, f, indent=2); f.write("\n")
     os.replace(tmp, path)
-    print(f"\033[32m✓\033[0m {path}: cs hooks, status line, usage-dock mod added" + (f" (backup .bak-{stamp})" if existed else ""))
+    print(f"\033[32m✓\033[0m {path}: cs hooks, status line, usage-dock + copy-buttons mods added" + (f" (backup .bak-{stamp})" if existed else ""))
 for n in notes:
     print("  " + n)
 E

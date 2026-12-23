@@ -6,6 +6,7 @@
 #                                 Claude panes get equal widths, the tree keeps its width
 #   cs-btn closeclaude PANE CLIENT  "✕ claude" (noob mode): close PANE (asks y/n); if PANE is the tree,
 #                                 the rightmost Claude pane instead; never the tree
+#   cs-btn split WINDOW DIR       Claude beside the tree in a new tab (tree 28 columns, CS_TREE_WIDTH=N changes it)
 #   cs-btn even WINDOW [TREE_W]   equal widths for the non-tree panes (only when they sit in one row)
 #
 # The "✕" on the current tab is plain tmux (confirm-before kill-window), see ~/.tmux.conf.
@@ -42,6 +43,15 @@ even() {
   done
 }
 
+# Claude beside the tree in a new tab: the tree gets TREE_W columns (at most a quarter of a narrow window).
+TREE_W=${CS_TREE_WIDTH:-28}
+split() {
+  local win=$1 dir=$2 W tree=$TREE_W
+  W=$(tmux display -p -t "$win" '#{window_width}')
+  ((tree <= W / 4)) || tree=$((W / 4))
+  tmux split-window -t "$win" -h -l "$((W - tree - 1))" -c "$dir" "claude; exec \$SHELL"
+}
+
 cmd=${1:-}; pane=${2:-}
 case "$cmd" in
   newtab)
@@ -51,7 +61,7 @@ case "$cmd" in
     name=$(basename "$dir"); base=$name; n=2  # same naming as `cs new`: name, name-2, name-3 ...
     while tmux list-windows -t "=$sess" -F '#W' | grep -qxF -- "$name"; do name=$base-$((n++)); done
     win=$(tmux new-window -d -P -F '#{window_id}' -t "=$sess:" -n "$name" -c "$dir" "ftree; exec \$SHELL") || exit 1
-    tmux split-window -t "$win" -h -l 62% -c "$dir" "claude; exec \$SHELL"
+    split "$win" "$dir"
     tmux select-window -t "$win"
     ;;
   addclaude)
@@ -83,10 +93,13 @@ case "$cmd" in
     tmux confirm-before ${client:+-t "$client"} -p "close this Claude pane? (y/n)" \
       "kill-pane -t $target ; run-shell -b '$HOME/.local/bin/cs-btn even $win'"
     ;;
+  split)
+    split "$pane" "${3:-$HOME}"
+    ;;
   even)
     even "$pane"
     ;;
   *)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     ;;
 esac

@@ -48,6 +48,7 @@ Ctrl+B [           scroll mode by keyboard
   ↑ ↓ PgUp PgDn    move (in scroll mode)
   / ?              search down / up, n next
   v … y           select, copy to laptop
+click ⧉ copy       copy code block / full link
 mouse drag         select = copy to laptop
 2× / 3× click      copy word / line
 Option+drag        terminal's own select

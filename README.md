@@ -54,7 +54,8 @@ The installer:
   survives updates. On a Mac without `tmux-256color` terminfo the installer writes `screen-256color` there.
 - puts `rich` and `pypdf` into `~/.local/lib/ftree-py` for Markdown/HTML/PDF previews
 - merges `claude/settings.template.json` into `~/.claude/settings.json`. It adds the `cs-attn` attention hooks,
-  the status line and the **usage-dock** mod (ctx / 5h / 7d usage bars above the prompt), and keeps your own settings.
+  the status line, the **usage-dock** mod (ctx / 5h / 7d usage bars above the prompt) and the **copy-buttons** mod
+  (click `⧉ copy` under a code block or link in a reply), and keeps your own settings.
 - backs up every file it replaces as `<file>.bak-<date>`
 
 It's safe to run again after `git pull`. Switch modes by re-running with the other flag. Local mode is just the
@@ -94,7 +95,7 @@ config/         keys.txt (the Alt+/ sheet), vim preview config + colour schemes
 tmux/tmux.conf
 share/ftree/agent/   laptop helper (ftree-get) templates, served by ftree-audio in server mode
 ftree-setup/    one-step tunnel + helper setup people run on their laptop (server mode)
-claude/         settings template, status line, mods/usage-dock and mods/xmas (local plugin marketplace;
+claude/         settings template, status line, mods/usage-dock, mods/copy-buttons and mods/xmas (local plugin marketplace;
                 xmas is off by default: `claude plugin install xmas@local-mods`)
 ```
 
