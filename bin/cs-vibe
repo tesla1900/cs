@@ -32,7 +32,7 @@ def main():
     session = opt(a, "--session")
     cmd = a.pop(0) if a else "menu"
     if cmd == "status-right":
-        sys.stdout.write(vibe.status_right(*(a[:5] if a else [session or ""])))
+        sys.stdout.write(vibe.status_right(*(a[:6] if a else [session or ""])))
     elif cmd == "menu":
         vibe.run_menu(a[0] if a else session, first="--first" in a)
     elif cmd == "ensure":
@@ -72,6 +72,7 @@ def main():
         vibe.run_splash(vibe.my_theme(session)["name"])
     elif cmd == "scene":
         vibe.run_scene(vibe.my_theme(session)["name"])
+        vibe.woke(session)
     elif cmd == "install-vim":
         print(vibe.install_vim())
     elif cmd == "snapshot" and a[0] == "cat":  # dev: contact sheet of every cat pose

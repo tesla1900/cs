@@ -9,7 +9,7 @@ Settings live per person in ~/.config/cs/vibe/<name>.conf (key=value lines) (nam
   level  noob | pro           (noob = [+ claude] [✕ claude] buttons top right; pro = keys only)
   offer  year this person was last asked about the Christmas theme (asked once, 1 Dec - 5 Jan)
 """
-import math, os, sys, time
+import math, os, subprocess, sys, time
 
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "cs", "vibe")
 BIN = os.path.expanduser("~/.local/bin/cs-vibe")
@@ -270,6 +270,30 @@ def maybe_lock(session, pr, activity, attached, locked):
         tmux("set-option", "-t", target, "@v_locked", activity, ";", "lock-session", "-t", target)
 
 
+def woke(session):
+    """A key ended the idle scene, so the person is here. tmux missed any focus change during the scene:
+    @woke tells cs-attn until the next real focus event; then clear the highlight of what they look at."""
+    if not session:
+        return
+    r = tmux("set-option", "-t", f"={session}:", "@woke", "1", ";",
+             "display-message", "-p", "-t", f"={session}:", "#{window_id}|#{@w_attn}")
+    win, _, attn = (r.stdout if r else "").strip().partition("|")
+    if attn:
+        attn_bg("look", win)
+
+
+def attn_bg(*args):
+    subprocess.Popen([os.path.expanduser("~/.local/bin/cs-attn"), *args], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def typed_since(activity, pane_attn):
+    """pane_attn = "PANE STATE TIME" of the current pane: a key since it was flagged means you have seen it."""
+    f = pane_attn.split()
+    if len(f) == 3 and f[2].isdigit() and activity.isdigit() and int(activity) > int(f[2]):
+        attn_bg("clear", f[0])
+
+
 def pulse_borders(session, now):
     """Attention pulse (cs-attn): flip @attn_ph on windows whose Claude waits on you; pane-border-style in
     ~/.tmux.conf reads it (amber / dim amber). Same 2 s phase as the tab pill. Only borders repaint (~2 KB)."""
@@ -284,11 +308,13 @@ def pulse_borders(session, now):
         tmux(*cmd[:-1])
 
 
-def status_right(session, activity="", attached="", locked="", attn=""):
+def status_right(session, activity="", attached="", locked="", attn="", pane_attn=""):
     pr = load_prefs(person_from_session(session))
     t = theme(pr["theme"])
     now = time.time()
     maybe_lock(session, pr, activity, attached, locked)
+    if attached not in ("", "0"):
+        typed_since(activity, pane_attn)
     if attn == "wait" and pr["mode"] == "on" and attached not in ("", "0"):
         pulse_borders(session, now)
     clock = time.strftime("%H:%M", time.localtime(now))

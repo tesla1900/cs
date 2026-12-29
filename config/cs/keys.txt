@@ -73,8 +73,9 @@ status bar         sprite + colour drift
 ftree header       scanner while busy
 ◆ amber tab/pane    Claude waits on you
 ● mint tab/pane     Claude finished
-focus it / type     clears the highlight
-stay on tab 7 s     clears ● finished
+go to it / type     clears the highlight
+/clear, /exit       clears it too
+stay on tab 7 s     clears ● in other panes
 
 ## File tree (ftree)
 j k / ↑ ↓          move

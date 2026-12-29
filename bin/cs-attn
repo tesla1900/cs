@@ -5,21 +5,27 @@ Called by Claude Code hooks (~/.claude/settings.json) with the hook JSON on stdi
 ($TMUX_PANE), and by tmux's pane-focus-in hook (`cs-attn clear %ID`).
 
   cs-attn notify   Notification hook: permission prompt / question → wait   (idle "waiting for input" ignored)
-  cs-attn ask      PreToolUse AskUserQuestion / ExitPlanMode → wait
+  cs-attn ask      PreToolUse AskUserQuestion / ExitPlanMode, PermissionRequest → wait
   cs-attn stop     Stop hook: turn finished → wait if the last reply asks you something / wants a go-ahead,
                    else done
-  cs-attn resume   PostToolUse: clears a wait (you approved / answered); a done stays
-  cs-attn clear [PANE]   UserPromptSubmit, pane focus: clear
-  cs-attn seen WINDOW    tab selected (tmux session-window-changed / client-session-changed): a done tab
-                   that stays the current tab of a focused client for SEEN_SECS is cleared (wait stays)
+  cs-attn resume   PostToolUse: clears a wait (you approved / answered that tool); a done stays
+  cs-attn clear [PANE]   UserPromptSubmit, SessionStart (/clear, /resume), SessionEnd, pane focus: clear
+  cs-attn look WINDOW    you moved to a tab / pane or came back to the terminal (tmux hooks): clears the pane
+                   you are on, then `seen`
+  cs-attn seen WINDOW    done panes of a tab that stays the current one for SEEN_SECS are cleared (wait stays)
+  cs-attn sync TARGET    recount the tab flags (a flagged pane was closed or moved)
+cs-vibe's status job also clears the pane you are on once you have typed since it was flagged.
 
 State: pane option @attn = wait | done; window option @w_attn = strongest of its panes (wait > done).
 Looks come from ~/.tmux.conf (@attn_tab, pane-border-style) using per-person @t_* colours; the tint is a
 per-pane window-style set here.
 """
+import contextlib
+import fcntl
 import os
 import subprocess
 import sys
+import time
 
 
 def tmux(*args):
@@ -29,54 +35,103 @@ def tmux(*args):
         return ""
 
 
+def engaged(sid):
+    """True when someone has this session's terminal in front of them. tmux's own "focused" flag goes stale
+    after the idle scene (focus changes during it never reach tmux), so a key that ended the scene sets
+    @woke (cs-vibe scene) until the next real focus event."""
+    if any("focused" in f and "suspended" not in f
+           for f in tmux("list-clients", "-t", sid, "-F", "#{client_flags}").split()):
+        return True
+    return tmux("display", "-p", "-t", sid + ":", "#{@woke}#{?session_attached,1,0}").strip() == "11"
+
+
 def watching(pane):
     """True when this pane is what the person is looking at right now (no point flagging it)."""
-    info = tmux("display", "-p", "-t", pane, "#{pane_active}#{window_active}#{session_attached}|#{session_id}")
+    info = tmux("display", "-p", "-t", pane, "#{pane_active}#{window_active}#{?session_attached,1,0}|#{session_id}")
     head, _, sid = info.strip().partition("|")
-    if not head.startswith("11") or head[2:] in ("", "0"):
-        return False
-    return "focused" in tmux("list-clients", "-t", sid, "-F", "#{client_flags}")
+    return head == "111" and engaged(sid)
 
 
-def refresh_window(pane):
-    win = tmux("display", "-p", "-t", pane, "#{window_id}").strip()
-    if not win:
+@contextlib.contextmanager
+def locked():
+    """One flag change at a time: two panes changing together used to leave a stale tab flag."""
+    path = os.path.expanduser("~/.cache/cs/attn.lock")
+    f = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        f = open(path, "w")
+        for _ in range(40):         # at most 2 s, then go on without it
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(.05)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if f:
+            f.close()
+
+
+def sync(target):
+    """Work out the tab flags (@w_attn) and the session flag (@s_attn) again from the panes."""
+    sess = tmux("display", "-p", "-t", target, "#{session_id}").strip()
+    if not sess:
         return
-    states = tmux("list-panes", "-t", win, "-F", "#{@attn}").split()
-    best = "wait" if "wait" in states else "done" if "done" in states else ""
-    if best:
-        tmux("set-option", "-w", "-t", win, "@w_attn", best)
-    else:
-        tmux("set-option", "-wu", "-t", win, "@w_attn", ";", "set-option", "-wu", "-t", win, "@attn_ph")
+    wins, had = {}, {}
+    for line in tmux("list-panes", "-s", "-t", sess, "-F", "#{window_id}|#{@w_attn}|#{@attn}").splitlines():
+        win, w, st = line.split("|")
+        had[win] = w
+        wins.setdefault(win, set()).add(st)
+    cmd, waits = [], False
+    for win, states in wins.items():
+        best = "wait" if "wait" in states else "done" if "done" in states else ""
+        waits = waits or best == "wait"
+        if best == had[win]:
+            continue
+        if best:
+            cmd += ["set-option", "-w", "-t", win, "@w_attn", best, ";"]
+        else:
+            cmd += ["set-option", "-wu", "-t", win, "@w_attn", ";", "set-option", "-wu", "-t", win, "@attn_ph", ";"]
     # session flag: the 2 s status job (cs-vibe status-right) pulses borders only while this is set
-    sess = tmux("display", "-p", "-t", pane, "#{session_id}").strip()
-    if sess:
-        waits = "wait" in tmux("list-windows", "-t", sess, "-F", "#{@w_attn}").split()
-        tmux(*(["set-option", "-t", sess, "@s_attn", "wait"] if waits else ["set-option", "-u", "-t", sess, "@s_attn"]))
+    cmd += ["set-option", "-t", sess, "@s_attn", "wait"] if waits else ["set-option", "-u", "-t", sess, "@s_attn"]
+    tmux(*cmd)
     tmux("refresh-client", "-S")
 
 
 SEEN_SECS = 7
 
 
+def done_panes(win):
+    rows = tmux("list-panes", "-t", win, "-F", "#{pane_id} #{@attn}").splitlines()
+    return [r.split()[0] for r in rows if r.endswith(" done")]
+
+
+def look(win):
+    """The person moved to this tab / pane, or came back to the terminal: the pane they are on is cleared
+    now, other finished panes of the tab after SEEN_SECS."""
+    info = tmux("display", "-p", "-t", win, "#{pane_id}|#{@attn}").strip()
+    pane, _, st = info.partition("|")
+    if st and watching(pane):
+        set_state(pane, "")
+    seen(win)
+
+
 def seen(win):
-    """Clear a done tab once it has been the current tab for SEEN_SECS (re-selecting restarts the count)."""
-    import time
-    if tmux("display", "-p", "-t", win, "#{@w_attn}").strip() != "done":
+    """Clear done panes once their tab has been the current one for SEEN_SECS (re-selecting restarts the count)."""
+    if not done_panes(win):
         return
     token = str(time.time_ns())
     tmux("set-option", "-w", "-t", win, "@attn_sel", token)
     time.sleep(SEEN_SECS)
-    info = tmux("display", "-p", "-t", win, "#{@attn_sel}|#{window_active}|#{session_attached}|#{session_id}").strip()
-    sel, active, attached, sid = (info.split("|") + ["", "", "", ""])[:4]
-    if sel != token or active != "1" or attached in ("", "0"):
+    info = tmux("display", "-p", "-t", win, "#{@attn_sel}|#{window_active}|#{session_id}").strip()
+    sel, active, sid = (info.split("|") + ["", "", ""])[:3]
+    if sel != token or active != "1" or not engaged(sid):
         return      # left the tab, or selected again (that run counts afresh)
-    if "focused" not in tmux("list-clients", "-t", sid, "-F", "#{client_flags}"):
-        return
-    for line in tmux("list-panes", "-t", win, "-F", "#{pane_id} #{@attn}").splitlines():
-        pid, _, st = line.partition(" ")
-        if st.strip() == "done":
-            set_state(pid, "")
+    for pid in done_panes(win):
+        set_state(pid, "")
     tmux("set-option", "-wu", "-t", win, "@attn_sel")
 
 
@@ -89,25 +144,35 @@ def start_seen(pane):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def set_state(pane, state):
-    if state and watching(pane):
-        state = ""
-    cur = tmux("display", "-p", "-t", pane, "#{@attn}").strip()
-    if cur == state:
-        return
-    if state:
-        # literal colour, set per pane: setting the option makes tmux redraw the pane (a format in the
-        # global window-style was cached and the tint stuck after clearing)
-        tint = tmux("display", "-p", "-t", pane, "#{@t_tint_%s}" % state).strip()
-        tmux("set-option", "-p", "-t", pane, "@attn", state, ";",
-             *(["set-option", "-p", "-t", pane, "window-style", "bg=" + tint] if tint else []))
-        if state == "done":
-            refresh_window(pane)
-            start_seen(pane)
+def set_state(pane, state, who=""):
+    """who = what the wait is for (agent + tool), so that another agent's tool doesn't clear it."""
+    with locked():
+        if state and watching(pane):
+            state = ""
+        cur = tmux("display", "-p", "-t", pane, "#{@attn}").strip()
+        if state:
+            # literal colour, set per pane: setting the option makes tmux redraw the pane (a format in the
+            # global window-style was cached and the tint stuck after clearing)
+            tint = tmux("display", "-p", "-t", pane, "#{@t_tint_%s}" % state).strip()
+            cmd = ["set-option", "-p", "-t", pane, "@attn", state, ";",
+                   "set-option", "-p", "-t", pane, "@attn_t", str(int(time.time()))]
+            if who or cur != "wait":
+                cmd += [";", "set-option", "-p", "-t", pane, "@attn_who", who]
+            if tint:
+                cmd += [";", "set-option", "-p", "-t", pane, "window-style", "bg=" + tint]
+            tmux(*cmd)
+        elif cur:
+            tmux("set-option", "-pu", "-t", pane, "@attn", ";", "set-option", "-pu", "-t", pane, "@attn_t", ";",
+                 "set-option", "-pu", "-t", pane, "@attn_who", ";", "set-option", "-pu", "-t", pane, "window-style")
+        else:
             return
-    else:
-        tmux("set-option", "-pu", "-t", pane, "@attn", ";", "set-option", "-pu", "-t", pane, "window-style")
-    refresh_window(pane)
+        sync(pane)
+    if state == "done":
+        start_seen(pane)
+
+
+def wait_for(data):
+    return f"{data.get('agent_id') or 'main'}/{data.get('tool_name') or ''}"
 
 
 def hook_input():
@@ -167,15 +232,23 @@ def main():
     pane = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("TMUX_PANE", "")
     if not pane or not cmd:
         return
+    if len(sys.argv) < 3 and os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+        return      # a `claude -p` started inside the pane: not the Claude you see there
     if cmd == "clear":
         set_state(pane, "")
     elif cmd == "seen":
         seen(pane)
+    elif cmd == "look":
+        look(pane)
+    elif cmd == "sync":
+        with locked():
+            sync(pane)
     elif cmd == "resume":
-        if tmux("display", "-p", "-t", pane, "#{@attn}").strip() == "wait":
+        st, _, who = tmux("display", "-p", "-t", pane, "#{@attn}|#{@attn_who}").strip().partition("|")
+        if st == "wait" and (not who or who == wait_for(hook_input())):
             set_state(pane, "")
     elif cmd == "ask":
-        set_state(pane, "wait")
+        set_state(pane, "wait", wait_for(hook_input()))
     elif cmd == "notify":
         data = hook_input()
         kind = str(data.get("notification_type") or "")

@@ -13,6 +13,16 @@
     "Stop": [
       { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn stop", "timeout": 5 } ] }
     ],
+    "PermissionRequest": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn ask", "timeout": 5 } ] }
+    ],
+    "SessionStart": [
+      { "matcher": "startup|resume|clear",
+        "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn clear", "timeout": 5 } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn clear", "timeout": 5 } ] }
+    ],
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "~/.local/bin/cs-attn clear", "timeout": 5 } ] }
     ]
