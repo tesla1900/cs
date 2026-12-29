@@ -1,0 +1,228 @@
+#!/usr/bin/python3
+"""cs-open — click a file path in Claude's output: select it in the tab's ftree and open its preview.
+
+  cs-open click PANE X Y CLIENT [HYPERLINK]    bound to MouseUp1Pane in ~/.tmux.conf (Claude panes only)
+
+Only text that is a file or folder on disk reacts. Understands ~ and relative paths, path:12, path#L12, Update(path),
+@path, a/path b/path (diffs), paths with spaces, paths wrapped over lines, and a bare name.ext that is unique in the
+git repo. Relative paths are looked up from Claude's folder, the tree's folder, their git repo, and folders on screen.
+Not in the prompt box / status line below it. A double click stays Claude's own "select word".
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.parse
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CUT = " \t()[]{}<>\"'`,;|│=:@\u00a0"      # a path may start / end next to these
+LINE = re.compile(r"^(.*?)(?::(\d+)(?:[-:]\d+)*|#L(\d+)(?:-L?\d+)?)$")
+WAKE = "\x1b[7777~"                       # ftree reads this as "look at your open request"
+
+
+def tmux(*args):
+    try:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=3).stdout.rstrip("\n")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def char_at(line, x):
+    """Index of the character in screen column x (wide characters take two columns); None right of the text."""
+    col = 0
+    for i, ch in enumerate(line):
+        col += 0 if unicodedata.combining(ch) or ch in "\u200d\ufe0f" else \
+            2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if x < col:
+            return i
+    return None
+
+
+def prompt_top(lines):
+    """First row of Claude's prompt box (the rule above the last ❯): nothing from there on is output."""
+    rule = lambda s: s.count("─") >= 10 and s.count("─") > len(s.strip()) * .6
+    for y in range(len(lines) - 1, 0, -1):
+        if lines[y].lstrip(" │").startswith("❯") and rule(lines[y - 1]):
+            return y - 1
+    return len(lines)
+
+
+def variants(lines, y, i):
+    """(text, index of the click in it): the row, and the row joined with its neighbours for a wrapped path."""
+    row = lines[y].rstrip()
+    out = [(row, i)]
+    start = len(row) - len(row.lstrip(" │⎿"))
+    after = lines[y + 1].strip(" │") if y + 1 < len(lines) else ""
+    before = lines[y - 1].rstrip(" │") if y else ""
+    first = " " not in row[start:i + 1]           # only the first / last word of a row can go on in the next one
+    last = " " not in row[i:]
+    if last and after:
+        out.append((row + after, i))
+    if first and before:
+        out.append((before + row[start:], len(before) + i - start))
+        if last and after:
+            out.append((before + row[start:] + after, len(before) + i - start))
+    return out
+
+
+def candidates(text, i):
+    """Pieces of text around index i that could be a path, longest first."""
+    if text[i].isspace():
+        return []
+    lo, hi = max(0, i - 400), min(len(text), i + 400)
+    starts = [s for s in range(lo, i + 1) if s == 0 or text[s - 1] in CUT]
+    ends = [e for e in range(i + 1, hi + 1) if e == len(text) or text[e] in CUT or
+            (text[e] in ".!?…*" and (e + 1 == len(text) or text[e + 1] in CUT))]
+    out = {text[s:e] for s in starts[-24:] for e in ends[:24]}
+    return sorted((c for c in out if c == c.strip() and c.count(" ") <= 6), key=len, reverse=True)
+
+
+def looks_like_path(c):
+    name = os.path.basename(c.rstrip("/"))
+    if "://" in c or not name.strip(".") or len(c) < 3:
+        return False
+    return "/" in c or bool(re.search(r"\w\.\w{1,10}$|^\.\w", name)) or name in ("Makefile", "Dockerfile", "LICENSE")
+
+
+def find(c, bases):
+    """(path, line) for one candidate, or None."""
+    m = LINE.match(c)
+    for text, line in ([(m[1], int(m[2] or m[3]))] if m else []) + [(c, 0)]:
+        if not looks_like_path(text):
+            continue
+        tries = [os.path.expanduser(text)] if text[0] in "/~" else [os.path.join(b, text) for b in bases]
+        if text[:2] in ("a/", "b/"):              # git diff header
+            tries += [os.path.join(b, text[2:]) for b in bases]
+        for p in tries:
+            if os.path.isabs(p) and os.path.exists(p):
+                return os.path.normpath(p), line
+    return None
+
+
+def git(base, *args):
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", base, *args], capture_output=True, text=True, timeout=2)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def folders(lines, *known):
+    """Where relative paths may start: the known folders, their git repos, then folders named on screen."""
+    out = []
+
+    def add(d):
+        if d and d != "/" and d not in out and len(out) < 24 and os.path.isdir(d):
+            out.append(d)
+    for d in known:
+        add(d)
+    tops = []
+    seen = re.findall(r"(?<![\w.])~?/[\w.+@/-]+", "\n".join(reversed(lines)))
+    for p in dict.fromkeys(os.path.expanduser(s.rstrip("/.")) for s in seen[:60]):
+        add(p if os.path.isdir(p) else os.path.dirname(p) if os.path.isfile(p) else "")
+    for d in list(out[:8]):
+        top = git(d, "rev-parse", "--show-toplevel").strip()
+        if top and top not in tops:
+            tops.append(top); add(top)
+    return out, tops
+
+
+def search(c, tops):
+    """A name.ext or dir/name.ext that isn't where we looked: the files in those git repos that end with it."""
+    m = LINE.match(c)
+    text, line = (m[1], int(m[2] or m[3])) if m else (c, 0)
+    text = text[2:] if text.startswith("./") else text
+    if text[0] in "/~" or "*" in text or not looks_like_path(text) or not re.search(r"\.\w{1,10}$", text):
+        return [], 0
+    hits = set()
+    for top in tops[:4]:
+        names = git(top, "ls-files", "-z", "-co", "--exclude-standard", "--", f":(glob)**/{text}").split("\0")
+        hits |= {os.path.join(top, n) for n in names if n and os.path.isfile(os.path.join(top, n))}
+    return sorted(hits), line
+
+
+def locate(lines, x, y, cwd, root):
+    """-> (path, line, message)"""
+    if not 0 <= y < prompt_top(lines):
+        return None, 0, ""
+    i = char_at(lines[y], x)
+    if i is None or i >= len(lines[y].rstrip()):
+        return None, 0, ""
+    cands = []
+    for text, at in variants(lines, y, i):
+        cands += candidates(text, at)
+    cands = [c for c in sorted(dict.fromkeys(cands), key=len, reverse=True) if looks_like_path(LINE.sub(r"\1", c))]
+    if not cands:
+        return None, 0, ""
+    bases, tops = folders(lines, cwd, root)
+    for c in cands:
+        hit = find(c, bases)
+        if hit:
+            return *hit, ""
+    for c in [c for c in cands if " " not in c][:4]:
+        hits, line = search(c, tops)
+        if len(hits) == 1:
+            return hits[0], line, ""
+        if hits:
+            return None, 0, f"{len(hits)} files are called {c}: click one with its folder"
+    return None, 0, ""
+
+
+def click(pane, x, y, client, link=""):
+    # wait for a possible second click: a double click selects a word in Claude
+    token = str(time.time_ns())
+    before = tmux("display", "-p", "-t", pane, "#{@cs_click}")
+    tmux("set-option", "-p", "-t", pane, "@cs_click", token)
+    if before.isdigit() and int(token) - int(before) < 450_000_000:
+        return                                                # this is the second one; the first sees the new token
+    screen = tmux("capture-pane", "-p", "-t", pane)           # as it was when clicked
+    time.sleep(max(0, .3 - (time.time_ns() - int(token)) / 1e9))
+    info = tmux("display", "-p", "-t", pane, "#{@cs_click}\t#{window_id}\t#{pane_current_path}\t#{pane_tty}\t#S")
+    now, win, cwd, tty, sess = (info.split("\t") + [""] * 5)[:5]
+    if now != token:
+        return
+    tree, root, live = "", "", False
+    for row in tmux("list-panes", "-t", win, "-F",
+                    "#{pane_id}\t#{pane_current_path}\t#{@ftree_pid}\t#{pane_start_command}").splitlines():
+        pid_, path_, ft, cmd = (row.split("\t") + [""] * 4)[:4]
+        if ft or "ftree" in cmd:
+            tree, root = pid_, path_
+            live = ft.isdigit() and os.path.exists(f"/proc/{ft}") if sys.platform == "linux" else bool(ft)
+    say = lambda s: tmux("display-message", *(["-c", client] if client else []), "-d", "3000", s.replace("#", "##"))
+    path, line, msg = None, 0, ""
+    if link.startswith("file://"):
+        u = urllib.parse.urlparse(link)
+        path = urllib.parse.unquote(u.path)
+        line = int((re.match(r"L?(\d+)", u.fragment) or [0, 0])[1])
+        path = path if os.path.exists(path) else None
+    if not path:
+        path, line, msg = locate(screen.split("\n"), int(x), int(y), cwd, root)
+    if not path:
+        if msg:
+            say(msg)
+        return
+    if live:
+        req = os.path.expanduser(f"~/.cache/ftree/open-{tree.lstrip('%')}")
+        os.makedirs(os.path.dirname(req), exist_ok=True)
+        with open(req + ".tmp", "w") as f:
+            f.write(f"{line}\n{path}")
+        os.replace(req + ".tmp", req)
+        tmux("send-keys", "-t", tree, "-l", WAKE)
+    elif os.path.isdir(path):
+        say("restart the tree to jump to folders: q in it, then ftree" if tree else "no file tree in this tab")
+    else:       # no ftree here, or one started before this feature: just the preview
+        env = {**os.environ, "FTREE_CLIENT": client, "FTREE_PANE_TTY": tty, "TMUX_PANE": pane,
+               "FTREE_USER": sess[len("claude-"):] if sess.startswith("claude-") else os.environ.get("CS_USER", "")}
+        r = subprocess.run([sys.executable, os.path.join(HERE, "ftree"), "--view", path, str(line)], env=env,
+                           capture_output=True, text=True)
+        if r.stdout.strip():
+            say(r.stdout.strip())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 6 and sys.argv[1] == "click":
+        click(*sys.argv[2:7])
+    else:
+        print(__doc__)

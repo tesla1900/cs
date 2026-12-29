@@ -49,6 +49,7 @@ Ctrl+B [           scroll mode by keyboard
   / ?              search down / up, n next
   v … y           select, copy to laptop
 click ⧉ copy       copy code block / full link
+click a file path  in Claude: open it + show in tree
 mouse drag         select = copy to laptop
 2× / 3× click      copy word / line
 Option+drag        terminal's own select
@@ -113,6 +114,7 @@ S / u / U          not needed locally
 q                  close
 D                  download this file
 Ctrl+S             save (vim)
+y / yy (vim)       copy to your clipboard
 ← →                scroll sideways (sheets, PDF)
 
 ## Log preview (live)

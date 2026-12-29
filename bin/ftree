@@ -27,6 +27,7 @@
   drag a file / folder with the mouse onto another folder: moves it there after Enter (Esc cancels); z undoes
      the last move. Never overwrites. Folders listed in ~/.config/ftree/locked-folders need
      "confirm" typed first.
+  click a path in Claude's output (cs-open): it is selected here and its preview opens
   p  play/pause the browser player    .  hide/show dotfiles    i  icons on/off    r  refresh    Ctrl+L  redraw    q  quit
 Auto-refreshes every 5s, so files Claude creates show up on their own.
 Git colours as in VS Code: M modified (orange) · U untracked / A added / R renamed (green)
@@ -492,8 +493,22 @@ def pane_tty():
 
 def preview_env(path):
     # FTREE_PANE_TTY: ftree-image sends kitty pictures through this pane (tmux drops passthrough from popups)
+    # FTREE_CLIENT: whose terminal a yank in vim goes to (several people share one tmux server)
     return {"FTREE_FILE": path, "FTREE_USER": me(), "FTREE_PY": sys.executable, "FTREE_AUDIO": AUDIO_BIN,
-            "FTREE_PANE_TTY": pane_tty()}
+            "FTREE_PANE_TTY": pane_tty() or os.environ.get("FTREE_PANE_TTY", ""), "FTREE_CLIENT": tmux_client()}
+
+
+def tmux_client():
+    if os.environ.get("FTREE_CLIENT"):  # started by cs-open
+        return os.environ["FTREE_CLIENT"]
+    if not os.environ.get("TMUX"):
+        return ""
+    try:
+        r = subprocess.run(["tmux", "display-message", "-p", "-t", os.environ.get("TMUX_PANE", ""), "#{client_name}"],
+                           capture_output=True, text=True, timeout=2)
+        return r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def write_lesskey():
@@ -530,14 +545,14 @@ def is_binary(path):
         return True
 
 
-def edit_file(scr, path):
+def edit_file(scr, path, line=0):
     """Open in vim: reads like a preview, typing edits it, q asks to save if anything changed."""
     name = os.path.basename(path)
     if is_binary(path) or os.path.getsize(path) > 20_000_000:
         cmd = (f"file -b {shlex.quote(path)} | less --mouse --wheel-lines=3 --lesskey-src={shlex.quote(LESSKEY)}"
                f" -P' {name}  ·  binary/large file  ·  D download  ·  q to close'")
     else:
-        cmd = f"vim --cmd 'source {PREVIEW_VIM}' {shlex.quote(path)}"
+        cmd = f"vim --cmd 'source {PREVIEW_VIM}' {f'+{line} ' if line else ''}{shlex.quote(path)}"
     run_popup(scr, cmd, name, env=preview_env(path))
 
 
@@ -600,7 +615,8 @@ def view_file(scr, path):
 def run_popup(scr, cmd, title, width="88%", height="88%", env=None):
     if os.environ.get("TMUX"):
         envs = [a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")]
-        subprocess.run(["tmux", "display-popup", "-E", "-w", width, "-h", height, *envs,
+        client = os.environ.get("FTREE_CLIENT")
+        subprocess.run(["tmux", "display-popup", *(["-c", client] if client else []), "-E", "-w", width, "-h", height, *envs,
                         "-T", f" {title} ", "sh", "-c", cmd])
     else:
         curses.def_prog_mode(); curses.endwin()
@@ -1100,8 +1116,74 @@ def activate(scr, t):
         t.git_status()
 
 
+def open_path(scr, t, path, line=0):
+    """Open one file the way Enter does; with a line number: the source in vim, at that line."""
+    if audio and audio.is_audio(path):
+        play_audio(scr, t, path)
+    elif line and ext(path) not in IMAGE_EXT | OFFICE_EXT | {"pdf"}:
+        edit_file(scr, path, line)
+    else:
+        view_file(scr, path)
+
+
+def reveal_path(t, path):
+    """Open the folders down to path and select it. False when it isn't in this tree."""
+    if not path.startswith(t.root.rstrip("/") + "/"):
+        real, root = os.path.realpath(path), os.path.realpath(t.root)
+        if not real.startswith(root.rstrip("/") + "/"):
+            return False
+        path = os.path.join(t.root, os.path.relpath(real, root))
+    if os.path.isdir(path):
+        t.open.add(path)
+    d = os.path.dirname(path)
+    while len(d) > len(t.root):
+        t.open.add(d); d = os.path.dirname(d)
+    for _ in range(2):
+        t.build()
+        for i, r in enumerate(t.rows):
+            if r[0] == path:
+                t.sel = i
+                return True
+        t.hidden = True  # a dotfile, while those are hidden
+    return False
+
+
+def open_request(scr, t):
+    """A path was clicked in Claude's output: cs-open left it in a file and woke us."""
+    req = os.path.expanduser("~/.cache/ftree/open-" + os.environ.get("TMUX_PANE", "").lstrip("%"))
+    try:
+        with open(req) as f:
+            line, _, path = f.read().partition("\n")
+        os.unlink(req)
+    except OSError:
+        return
+    if t.drop or t.confirm or t.mdrag:  # choosing a folder right now: don't move the selection
+        t.flash = ("finish or cancel (Esc) this first", time.time() + 3)
+        return
+    inside = reveal_path(t, path)
+    t.git_status()
+    if not inside:
+        t.flash = (f"{os.path.basename(path)} is outside this folder", time.time() + 4)
+    draw(scr, t)
+    if os.path.isfile(path):
+        open_path(scr, t, path, int(line or 0))
+        t.git_status()
+
+
+def view_once(path, line):
+    """ftree --view PATH [LINE]: only the preview popup (cs-open, when the tab has no running ftree)."""
+    write_lesskey()
+    t = Tree(os.path.dirname(path) or ".")
+    open_path(None, t, path, line)
+    if t.flash[0]:
+        print(t.flash[0])
+
+
 def main(scr, root):
     write_lesskey()
+    if os.environ.get("TMUX_PANE"):  # tells cs-open that this ftree takes open requests
+        subprocess.run(["tmux", "set-option", "-p", "-t", os.environ["TMUX_PANE"], "@ftree_pid", str(os.getpid())],
+                       capture_output=True)
     curses.curs_set(0)
     init_colors()
     curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
@@ -1134,6 +1216,7 @@ def main(scr, root):
 
 CSI_KEY = re.compile(r"\[(\d+);(\d+)u|\[27;(\d+);(\d+)~")
 PASTE = -2  # read_key: text was pasted / files were dropped (in t.pasted)
+OPEN = -3   # read_key: cs-open has a path for us
 
 
 def read_paste(scr, t):
@@ -1196,6 +1279,8 @@ def read_key(scr, t):
         scr.timeout(t.tick())
     if seq == "[200~":
         return read_paste(scr, t)
+    if seq == "[7777~":
+        return OPEN
     if not seq:
         return 27  # Esc on its own
     m = CSI_KEY.fullmatch(seq)
@@ -1222,6 +1307,9 @@ def loop(scr, t):
             k = read_key(scr, t)
         except KeyboardInterrupt:
             return
+        if k == OPEN:
+            open_request(scr, t)
+            continue
         if t.reveal:  # an upload landed: show it
             t.open.add(t.reveal); t.reveal = None; t.build()
         if t.mdrag:
@@ -1425,11 +1513,16 @@ def loop(scr, t):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print(__doc__); sys.exit()
+    if len(sys.argv) > 2 and sys.argv[1] == "--view":
+        view_once(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0)
+        sys.exit()
     os.environ.setdefault("ESCDELAY", "25")
     try:
         curses.wrapper(main, sys.argv[1] if len(sys.argv) > 1 else ".")
     except KeyboardInterrupt:
         pass
     finally:
+        if os.environ.get("TMUX_PANE"):
+            subprocess.run(["tmux", "set-option", "-pu", "-t", os.environ["TMUX_PANE"], "@ftree_pid"], capture_output=True)
         sys.stdout.write("\033[?1003l\033[?1002l\033[?2004l" + ("\033[>4;0m" if os.environ.get("TMUX") else ""))
         sys.stdout.flush()

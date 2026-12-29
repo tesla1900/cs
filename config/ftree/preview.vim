@@ -22,6 +22,23 @@ nnoremap <silent> q :confirm qall<CR>
 nnoremap <silent> <C-s> :update<CR>
 inoremap <silent> <C-s> <Esc>:update<CR>gi
 
+" y (also yy, y$, a mouse selection + y) copies to the clipboard of your own computer too. tmux passes it on to
+" $FTREE_CLIENT, the terminal of the person who opened this; without tmux: OSC 52. Deletes and named registers don't.
+function! s:YankOut(ev) abort
+  if a:ev.operator !=# 'y' || index(['', '"', '*', '+'], a:ev.regname) < 0 | return | endif
+  let l:text = join(a:ev.regcontents, "\n") . (a:ev.regtype ==# 'V' ? "\n" : '')
+  if empty(l:text) | return | endif
+  if empty($TMUX)
+    call echoraw("\e]52;c;" . substitute(system('base64', l:text), '\n', '', 'g') . "\x07")
+  else
+    call system('tmux load-buffer -w ' . (empty($FTREE_CLIENT) ? '' : '-t ' . shellescape($FTREE_CLIENT) . ' ') . '-', l:text)
+  endif
+  let l:n = len(a:ev.regcontents)
+  redraw
+  echo v:shell_error ? 'yanked (the clipboard could not be reached)' : 'copied to your clipboard' . (l:n > 1 ? ': ' . l:n . ' lines' : '')
+endfunction
+autocmd TextYankPost * call s:YankOut(copy(v:event))
+
 " D downloads this file to your computer, like D in ftree (helper: straight into Downloads, else the browser
 " tab), until you edit something here; from the first edit on, D is vim's own D (delete to end of line).
 " :Download works any time.
@@ -34,4 +51,4 @@ command! Download call s:FtreeDownload()
 autocmd InsertEnter * let b:ftree_edited = 1
 autocmd TextChanged,TextChangedI * if &modified | let b:ftree_edited = 1 | endif
 nnoremap <silent><expr> D get(b:, 'ftree_edited', 0) ? 'D' : ':Download<CR>'
-set statusline=\ %f%{&modified?'\ \ ●\ unsaved':''}%=%{get(b:,'ftree_edited',0)?'':'D\ download\ \ ·\ \ '}i\ edit\ \ ·\ \ Esc\ stop\ editing\ \ ·\ \ Ctrl+S\ save\ \ ·\ \ q\ close
+set statusline=\ %f%{&modified?'\ \ ●\ unsaved':''}%=%{get(b:,'ftree_edited',0)?'':'D\ download\ \ ·\ \ '}y\ copy\ \ ·\ \ i\ edit\ \ ·\ \ Esc\ stop\ editing\ \ ·\ \ Ctrl+S\ save\ \ ·\ \ q\ close
