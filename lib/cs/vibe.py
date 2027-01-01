@@ -924,15 +924,15 @@ class Scene:
                 d[0], d[1] = random.randrange(self.w), -random.randrange(6)
 
 
-def make_scene(w, h, t, rain=True):
-    """The theme's scene; rain=False is the short version behind the intro's logo."""
+def make_scene(w, h, t, rain=True, first=None):
+    """The theme's scene; rain=False is the short version behind the intro's logo. first = the space cat's first act."""
     if t["name"] == "space":
         import space
-        return space.SpaceScene(w, h, t, rain)
+        return space.SpaceScene(w, h, t, rain, first)
     return Scene(w, h, t, rain)
 
 
-def run_scene(theme_name, seconds=None):
+def run_scene(theme_name, seconds=None, first=None):
     """Full-screen lofi scene until a key is pressed (lock-command after idle, or the menu preview)."""
     t = theme(theme_name)
     with Term() as tm:
@@ -943,7 +943,7 @@ def run_scene(theme_name, seconds=None):
             if cur != size:
                 size = cur
                 w, h = size
-                cv, sc = Canvas(w, h), make_scene(w, h, t)
+                cv, sc = Canvas(w, h), make_scene(w, h, t, first=first)
                 tm.out.write("\033[2J")
             now = time.time() - t0
             sc.draw(cv, now)

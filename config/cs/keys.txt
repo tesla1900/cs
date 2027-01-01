@@ -70,6 +70,7 @@ cs vibe set theme X  dusk arcade xmas space
 cs vibe set motion X  on | calm | off
 cs vibe set idle X   minutes | off
 cs vibe splash     play the intro now
+cs vibe scene X    space cat: kick play fall
 status bar         sprite + colour drift
 ftree header       scanner while busy
 ◆ amber tab/pane    Claude waits on you
@@ -152,5 +153,6 @@ Ctrl+G             edit prompt in $EDITOR
 Ctrl+V             paste image
 Ctrl+C             clear input (twice = quit)
 /plugin → xmas     Christmas look on / off
+/plugin → space    Gargantua look on / off
 cache 93%          prompt-cache hit, session
 ● ● ●  (below)     last 3 prompts: green hit (≥85%), red miss

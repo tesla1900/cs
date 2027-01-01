@@ -16,7 +16,7 @@ colours files by git status (**M** modified, **U** new) and marks folders with a
 | ![Markdown preview](docs/screenshots/markdown.png) **Enter on Markdown / HTML**: rendered preview (`e` = source in vim) | ![Picture preview](docs/screenshots/image.png) **Enter on a picture**: shown in the terminal, sharp in kitty / ghostty |
 | ![Live log viewer](docs/screenshots/logs.png) **Enter on a log**: live viewer that follows new lines, search, wrap | ![Cheat sheet](docs/screenshots/cheatsheet.png) **Alt+/**: every key on one sheet |
 | ![Theme menu](docs/screenshots/themes.png) **Alt+T**: four themes, animations, idle scene, noob / pro buttons | ![Christmas idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene (the cat walks, Santa flies by) |
-| ![Gargantua idle scene](docs/screenshots/space.png) **Gargantua** theme (`cs vibe set theme space`): a cat in a space suit circles a black hole and now and then kicks it off the screen | ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme |
+| ![Gargantua idle scene](docs/screenshots/space.png) **Gargantua** theme (`cs vibe set theme space`): a cat in a space suit circles a black hole, kicks it off the screen, plays ball with it, or falls in and comes back out in style (`cs vibe scene kick\|play\|fall`) | ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme |
 | Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. | |
 
 <sub>The screenshots use a made-up demo project and the Christmas theme (`cs vibe set theme xmas`; the default is Lofi Dusk).
@@ -100,8 +100,9 @@ config/         keys.txt (the Alt+/ sheet), vim preview config + colour schemes
 tmux/tmux.conf
 share/ftree/agent/   laptop helper (ftree-get) templates, served by ftree-audio in server mode
 ftree-setup/    one-step tunnel + helper setup people run on their laptop (server mode)
-claude/         settings template, status line, mods/usage-dock, mods/copy-buttons and mods/xmas (local plugin marketplace;
-                xmas is off by default: `claude plugin install xmas@local-mods`)
+claude/         settings template, status line, mods/usage-dock, mods/copy-buttons, mods/xmas and mods/space (local plugin marketplace;
+                xmas and space are off by default: `claude plugin install space@local-mods`; each shows
+                only on its own cs theme)
 ```
 
 When you add or change a key, add it to `config/cs/keys.txt` in the same change.

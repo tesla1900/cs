@@ -4,7 +4,7 @@
   cs-vibe menu [session]        pick theme / motion / idle scene (first run: welcome; Alt+T in tmux)
   cs-vibe set theme|motion|idle|level VALUE [--session S]    e.g. set theme arcade · set motion calm · set idle 10|off · set level pro
   cs-vibe get [theme|motion|idle|level]    show the current settings
-  cs-vibe splash | scene        play the launch intro / idle scene now (any key stops it)
+  cs-vibe splash | scene        play the launch intro / idle scene now (any key stops it); space theme: scene kick|play|fall
   cs-vibe intro                 the intro cs plays on attach (only with motion on)
   cs-vibe apply [session|--all] push settings into tmux · ensure SESSION: first-run menu, then apply
   cs-vibe status-right SESSION [ACTIVITY ATTACHED LOCKED]   status-bar chunk tmux asks for every 2 s (sprite + clock; starts the idle scene)
@@ -71,7 +71,7 @@ def main():
     elif cmd == "splash":
         vibe.run_splash(vibe.my_theme(session)["name"])
     elif cmd == "scene":
-        vibe.run_scene(vibe.my_theme(session)["name"])
+        vibe.run_scene(vibe.my_theme(session)["name"], first=a[0] if a else None)
         vibe.woke(session)
     elif cmd == "install-vim":
         print(vibe.install_vim())
