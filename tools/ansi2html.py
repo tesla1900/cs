@@ -24,8 +24,9 @@ def c256(n):
 
 def parse(text):
     rows = []
+    st = {"fg": None, "bg": None, "b": False, "d": False, "i": False, "u": False, "r": False}  # tmux carries colours on to the next line
     for line in text.split("\n")[:ROWS]:
-        cells, st = [], {"fg": None, "bg": None, "b": False, "d": False, "i": False, "u": False, "r": False}
+        cells = []
         i = 0
         while i < len(line):
             ch = line[i]

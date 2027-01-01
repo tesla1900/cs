@@ -2,12 +2,12 @@
 # screenshots.sh OUT_DIR FONT_DIR — retakes docs/screenshots: a made-up project in its own tmux server and its own
 # cs settings (nobody's sessions or prefs are touched), captured from an outer tmux -> ansi2html.py -> headless Chromium.
 #   FONT_DIR   JetBrainsMonoNerdFontMono-{Regular,Bold}.ttf
-#   THEME      xmas (default) | dusk ; arcade.png is always Neon Arcade
+#   THEME      space (default) | dusk | xmas ; arcade.png is always Neon Arcade
 #   CHROME     a Chromium / headless_shell binary
 # Needs cs installed (~/.local/bin) and a logged-in claude: one short Haiku prompt fills the Claude pane.
 set -uo pipefail
 OUT=$(realpath "$1") FONT=$(realpath "$2") TOOLS=$(cd "$(dirname "$0")" && pwd)
-THEME=${THEME:-xmas} CHROME=${CHROME:-chromium} COLS=160 ROWS=42
+THEME=${THEME:-space} CHROME=${CHROME:-chromium} COLS=160 ROWS=42
 arcade=; if [ "$THEME" != arcade ]; then THEME=arcade "$0" "$@" & arcade=$!; fi
 W=$(mktemp -d); P=$W/code/acme-app
 unset TMUX TMUX_PANE
@@ -65,7 +65,7 @@ cp ~/.config/cs/keys.txt "$XDG_CONFIG_HOME/cs/"
 printf 'theme=%s\nmode=on\nidle=0\nlevel=noob\noffer=%s\nchosen=1\n' "$THEME" "$(date +%Y)" > "$XDG_CONFIG_HOME/cs/vibe/you.conf"
 sed 's/#{pane_current_path} /~\/code\/acme-app /' ~/.tmux.conf > "$W/tmux.conf"   # not this machine's temp folder
 # no status line / usage bars: they would show this machine and account
-echo '{"statusLine":{"type":"command","command":"echo \"~/code/acme-app\""},"enabledPlugins":{"usage-dock@local-mods":false,"xmas@local-mods":true,"copy-buttons@local-mods":true}}' > "$W/claude.json"
+echo '{"statusLine":{"type":"command","command":"echo \"~/code/acme-app\""},"enabledPlugins":{"usage-dock@local-mods":false,"xmas@local-mods":true,"space@local-mods":true,"copy-buttons@local-mods":true}}' > "$W/claude.json"
 inner -f "$W/tmux.conf" new-session -d -s claude-you -n home -x $COLS -y $((ROWS - 1)) -c "$P" 'sleep 600'
 sleep .5
 work=$(inner new-window -P -F '#{window_id}' -t claude-you: -n acme-app -c "$P" ftree)
@@ -121,5 +121,11 @@ keys g j l j Enter; sleep 3; shot image "Enter on a picture — preview in the t
 keys g j j j l j Enter; sleep 2; shot logs "Enter on a log — live viewer, follows new lines"; keys q; sleep .5
 keys M-/; sleep 1.5; shot cheatsheet "Alt+/ — every key on one sheet"; keys q; sleep .5
 keys M-t; sleep 1.5; shot themes "Alt+T — look & motion"; keys Escape; sleep .5
-keys M-l; sleep ${SCENE_SECS:-12}; shot scene "Alt+L (or idle) — idle scene"; keys Space; sleep 1
+scene() {  # NAME SECONDS [ACT]: the idle scene, that long after it starts (space: which of the cat's acts comes first)
+  inner set -t claude-you lock-command "$HOME/.local/bin/cs-vibe scene ${3:-} --session claude-you"
+  keys M-l; sleep "$2"; shot "$1" "Alt+L (or idle) — idle scene"; keys Space; sleep 1
+}
+if [ "$THEME" = space ]; then
+  scene scene "${SCENE_SECS:-10}" fall; scene space-kick 2.4 kick; scene space-play 9 play
+else scene scene "${SCENE_SECS:-12}"; fi
 wait "${jobs_[@]}" $arcade

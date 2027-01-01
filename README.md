@@ -15,12 +15,12 @@ colours files by git status (**M** modified, **U** new) and marks folders with a
 |---|---|
 | ![Markdown preview](docs/screenshots/markdown.png) **Enter on Markdown / HTML**: rendered preview (`e` = source in vim) | ![Picture preview](docs/screenshots/image.png) **Enter on a picture**: shown in the terminal, sharp in kitty / ghostty |
 | ![Live log viewer](docs/screenshots/logs.png) **Enter on a log**: live viewer that follows new lines, search, wrap | ![Cheat sheet](docs/screenshots/cheatsheet.png) **Alt+/**: every key on one sheet |
-| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: four themes, animations, idle scene, noob / pro buttons | ![Christmas idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene (the cat walks, Santa flies by) |
-| ![Gargantua idle scene](docs/screenshots/space.png) **Gargantua** theme (`cs vibe set theme space`): a cat in a space suit circles a black hole, kicks it off the screen, plays ball with it, or falls in and comes back out in style (`cs vibe scene kick\|play\|fall`) | ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme |
-| Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. | |
+| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: four themes, animations, idle scene, noob / pro buttons | ![Gargantua idle scene: the cat flies out of the black hole on a rainbow](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene. In **Gargantua** (`cs vibe set theme space`) a cat in a space suit circles a black hole, falls in and comes back out in style |
+| ![The cat kicks the black hole away](docs/screenshots/space-kick.png) It also kicks the hole off the screen... | ![The cat bounces the black hole on its head](docs/screenshots/space-play.png) ...or plays ball with it (`cs vibe scene kick\|play\|fall`) |
+| ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme | Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. |
 
-<sub>The screenshots use a made-up demo project and the Christmas theme (`cs vibe set theme xmas`; the default is Lofi Dusk).
-Retake them with `tools/screenshots.sh`.</sub>
+<sub>The screenshots use a made-up demo project and the Gargantua theme (`cs vibe set theme space`; the default is Lofi Dusk) with the
+`space` mod for Claude Code. Retake them with `tools/screenshots.sh`.</sub>
 
 ## Local vs server
 

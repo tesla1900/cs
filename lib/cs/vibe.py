@@ -30,7 +30,7 @@ THEMES = {
                  pink="#ff8080", cyan="#a5e4f4", violet="#55c184", amber="#f6cd68", mint="#a4ebb0",
                  red="#ff4545", blue="#86b6ea", orange="#f2a462", tint="#4a7fb0"),
     # "pink" (main accent) is the cyan of a cockpit display; warm colours are the glow of the disk
-    "space": dict(label="Gargantua", blurb="deep space, cockpit cyan, ember",
+    "space": dict(label="Gargantua", blurb="deep space, cyan and ember",
                   bg="#070a12", panel="#0f1626", line="#25344f", fg="#d8e5f6", dim="#7288aa",
                   pink="#3fdcff", cyan="#a3c8ff", violet="#8e8dff", amber="#ffc457", mint="#5cf0b5",
                   red="#ff5468", blue="#5b94ff", orange="#ff8f4f"),
@@ -1042,7 +1042,7 @@ def card_lines(name, selected, width):
                                   for s, k in seg)))
     lines.append(line(""))
     bar = (f"{fgc(t['violet'])}▐{bgc(t['violet'])}{fgc(t['bg'])} you {bgc(t['bg'])}{fgc(t['violet'])}▌ "
-           f"{fgc(t['pink'])}1 api {fgc(t['dim'])}2 web  {fgc(t['pink'])}▃{fgc(t['mint'])}▅{fgc(t['cyan'])}▂{fgc(t['blue'])}▆ "
+           f"{fgc(t['pink'])}1 api {fgc(t['dim'])}2 web {fgc(t['pink'])}▃{fgc(t['mint'])}▅{fgc(t['cyan'])}▂{fgc(t['blue'])}▆ "
            f"{fgc(t['bg'])}{bgc(t['pink'])}14:07{bgc(t['bg'])}")
     lines.append(line(bar))
     lines.append(f"{fgc(bd)}╰{'─' * (width - 2)}╯{rst}")
