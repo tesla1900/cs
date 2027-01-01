@@ -65,8 +65,8 @@ cs mode noob|pro   buttons on / keys only
 
 ## Look & motion
 Alt+T              theme/motion/idle/mode
-Alt+L              lofi scene now
-cs vibe set theme X  dusk | arcade | xmas
+Alt+L              idle scene now
+cs vibe set theme X  dusk arcade xmas space
 cs vibe set motion X  on | calm | off
 cs vibe set idle X   minutes | off
 cs vibe splash     play the intro now

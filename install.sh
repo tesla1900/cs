@@ -104,6 +104,7 @@ E
   put "$TMP/$n" "$BIN/$n" 755
 done
 put "$REPO/lib/cs/vibe.py" "$LIB/cs/vibe.py"
+put "$REPO/lib/cs/space.py" "$LIB/cs/space.py"
 for f in "$REPO"/share/ftree/agent/*; do put "$f" "$SHARE/ftree/agent/$(basename "$f")"; done
 put "$REPO/config/cs/keys.txt" "$CONF/cs/keys.txt"
 put "$REPO/config/ftree/preview.vim" "$CONF/ftree/preview.vim"

@@ -15,8 +15,9 @@ colours files by git status (**M** modified, **U** new) and marks folders with a
 |---|---|
 | ![Markdown preview](docs/screenshots/markdown.png) **Enter on Markdown / HTML**: rendered preview (`e` = source in vim) | ![Picture preview](docs/screenshots/image.png) **Enter on a picture**: shown in the terminal, sharp in kitty / ghostty |
 | ![Live log viewer](docs/screenshots/logs.png) **Enter on a log**: live viewer that follows new lines, search, wrap | ![Cheat sheet](docs/screenshots/cheatsheet.png) **Alt+/**: every key on one sheet |
-| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: three themes, animations, idle scene, noob / pro buttons | ![Christmas idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene (the cat walks, Santa flies by) |
-| ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme | Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. |
+| ![Theme menu](docs/screenshots/themes.png) **Alt+T**: four themes, animations, idle scene, noob / pro buttons | ![Christmas idle scene](docs/screenshots/scene.png) **Alt+L, or after idle**: pixel scene (the cat walks, Santa flies by) |
+| ![Gargantua idle scene](docs/screenshots/space.png) **Gargantua** theme (`cs vibe set theme space`): a cat in a space suit circles a black hole and now and then kicks it off the screen | ![Neon Arcade theme](docs/screenshots/arcade.png) **Neon Arcade** theme |
+| Office files and PDFs open as a text view too (sheets as a grid), and audio plays in a browser player tab. | |
 
 <sub>The screenshots use a made-up demo project and the Christmas theme (`cs vibe set theme xmas`; the default is Lofi Dusk).
 Retake them with `tools/screenshots.sh`.</sub>
@@ -73,7 +74,7 @@ cs ls [--all]       # your tabs (all people's on a server)
 cs go               # reattach after closing the terminal / reconnecting
 cs done [name]      # close a tab
 cs mode noob|pro    # noob = [+ claude] [✕ claude] buttons top right; pro = keys only
-cs vibe             # look & motion: themes dusk / arcade / xmas, animations, idle scene
+cs vibe             # look & motion: themes dusk / arcade / xmas / space, animations, idle scene
 ```
 
 Press **Alt+/** in tmux (or `?` in the tree) for every key. Some of them:
@@ -83,7 +84,7 @@ Press **Alt+/** in tmux (or `?` in the tree) for every key. Some of them:
 | Alt+←↑→↓ | move between panes |
 | Alt+[ / Alt+] / Alt+1..9 | previous / next / nth tab |
 | Alt+n / Alt+s / Alt+w | new Claude beside / below, close pane |
-| Alt+T / Alt+L | theme menu / lofi idle scene |
+| Alt+T / Alt+L | theme menu / idle scene |
 | Enter (tree) | open: vim popup, rendered Markdown/HTML, office/PDF text view, live log viewer, picture, audio |
 | e / b / D (tree) | edit in vim / open in browser or app / download or reveal |
 | drag a row onto a folder | move (z undoes); folders in `~/.config/ftree/locked-folders` need "confirm" typed |
@@ -94,6 +95,7 @@ Press **Alt+/** in tmux (or `?` in the tree) for every key. Some of them:
 bin/            cs, cs-* (attention, buttons, keys sheet, paste, picker, vibe), ftree + ftree-* (audio/browser
                 daemon, docs, image, log, render previews)
 lib/cs/vibe.py  themes, palettes, sprites, idle scene: shared by everything
+lib/cs/space.py the space theme's scene: black hole + astronaut cat
 config/         keys.txt (the Alt+/ sheet), vim preview config + colour schemes
 tmux/tmux.conf
 share/ftree/agent/   laptop helper (ftree-get) templates, served by ftree-audio in server mode

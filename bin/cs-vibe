@@ -8,7 +8,7 @@
   cs-vibe intro                 the intro cs plays on attach (only with motion on)
   cs-vibe apply [session|--all] push settings into tmux · ensure SESSION: first-run menu, then apply
   cs-vibe status-right SESSION [ACTIVITY ATTACHED LOCKED]   status-bar chunk tmux asks for every 2 s (sprite + clock; starts the idle scene)
-  cs-vibe install-vim           regenerate the vim colour schemes (lofi_dusk / lofi_arcade / lofi_xmas)
+  cs-vibe install-vim           regenerate the vim colour schemes (lofi_dusk / lofi_arcade / lofi_xmas / lofi_space)
 
 Settings are per person (tmux session claude-<name>), stored in ~/.config/cs/vibe/<name>.conf.
 Source of truth for colours and sprites: ~/.local/lib/cs/vibe.py.
@@ -93,13 +93,13 @@ def main():
             for row in cv.px:
                 f.write(b"".join(bytes(int(v) for v in (vibe.rgb(c) if isinstance(c, str) else c)) * scale for c in row) * scale)
     elif cmd == "snapshot":  # dev: cs-vibe snapshot scene|splash THEME out.ppm  (view with ffmpeg -> png)
-        kind, name, out = a[0], a[1], a[2]
+        kind, name, out = a[0], a[1], a[2]  # optional: seconds into it, WxH
         t = vibe.theme(name)
-        w, h = (80, 24) if kind == "scene" else (64, 14)
-        cv, sc = vibe.Canvas(w, h), vibe.Scene(w, h, t, rain=kind == "scene")
+        w, h = map(int, a[4].split("x")) if len(a) > 4 else (80, 24) if kind == "scene" else (64, 14)
+        cv, sc = vibe.Canvas(w, h), vibe.make_scene(w, h, t, rain=kind == "scene")
         for i in range(8):
             sc.step()
-        sc.draw(cv, 12.5)
+        sc.draw(cv, float(a[3]) if len(a) > 3 else 12.5)
         if kind == "splash":
             vibe.draw_logo(cv, t, (w - vibe.LOGO_W) // 2 - 2, 3, 99)
         scale = 8

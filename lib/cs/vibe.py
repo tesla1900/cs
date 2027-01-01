@@ -1,10 +1,11 @@
 """cs vibe — the shared look of the cs workspace: palettes, per-person settings, pixel sprites.
 
 Used by cs-vibe (CLI), ftree, ftree-render, cs-keys, cs-pick and the vim previews, so every tool
-draws from the same palettes (dusk = muted neon, arcade = vivid synthwave, xmas = snowy Christmas night).
+draws from the same palettes (dusk = muted neon, arcade = vivid synthwave, xmas = snowy Christmas night,
+space = black hole, its scene is in space.py).
 
 Settings live per person in ~/.config/cs/vibe/<name>.conf (key=value lines) (name = tmux session claude-<name>):
-  theme  dusk | arcade | xmas  mode  on | calm | off  (calm = colours, no motion; off = no extras)
+  theme  dusk | arcade | xmas | space  mode  on | calm | off  (calm = colours, no motion; off = no extras)
   idle   minutes before the lofi scene appears, 0 = never
   level  noob | pro           (noob = [+ claude] [✕ claude] buttons top right; pro = keys only)
   offer  year this person was last asked about the Christmas theme (asked once, 1 Dec - 5 Jan)
@@ -28,6 +29,11 @@ THEMES = {
                  bg="#0f1d1c", panel="#182e2b", line="#2f5047", fg="#eef5ee", dim="#86a99b",
                  pink="#ff8080", cyan="#a5e4f4", violet="#55c184", amber="#f6cd68", mint="#a4ebb0",
                  red="#ff4545", blue="#86b6ea", orange="#f2a462", tint="#4a7fb0"),
+    # "pink" (main accent) is the cyan of a cockpit display; warm colours are the glow of the disk
+    "space": dict(label="Gargantua", blurb="deep space, cockpit cyan, ember",
+                  bg="#070a12", panel="#0f1626", line="#25344f", fg="#d8e5f6", dim="#7288aa",
+                  pink="#3fdcff", cyan="#a3c8ff", violet="#8e8dff", amber="#ffc457", mint="#5cf0b5",
+                  red="#ff5468", blue="#5b94ff", orange="#ff8f4f"),
 }
 SNOW = "#f4f9ff"
 DEFAULT_THEME = "dusk"
@@ -256,6 +262,18 @@ def fairy_lights(t, now, n=7):
     return "".join(f"#[fg={mixh(t[bulbs[i % 4]], t['bg'], .65 if (i + step) % 3 == 0 else 0)}]●" for i in range(n))
 
 
+def orbit_bar(t, now, n=7):
+    """Space: the cat circles a tiny black hole in the equalizer's place, and every 90 s kicks it away."""
+    step, gas = int(now // 2), f"#[fg={t['orange']}]"
+    hole = f"{gas}╶◉╴"
+    kick = step % 45
+    if kick < 5:
+        return (f"  🐱{hole}", f" 🐱{gas}✦ ◉ ", f"🐱{gas} ·  ◉", "🐱     ", f"🐱 {hole} ")[kick]
+    dim = f"#[fg={t['dim']}]"
+    return (f"🐱{hole}  ", f"  {gas}╶🐱╴ ", f"  {hole}🐱", f"  {hole}{dim}• ", f"  {hole}  ",
+            f" {dim}•{hole}  ")[(kick - 5) % 6]
+
+
 def maybe_lock(session, pr, activity, attached, locked):
     """Idle scene: tmux's own lock-after-time never fires here, so the status job (runs every few seconds
     while someone is attached) starts the scene itself once the session has had no input for `idle` minutes.
@@ -322,7 +340,7 @@ def status_right(session, activity="", attached="", locked="", attn="", pane_att
         return f"#[bg={t['violet']},fg={t['bg']},bold] {clock} #[default]"
     acc = drift_color(t, now) if pr["mode"] == "on" else t["violet"]
     dither = "".join(f"#[fg={mixh(t['bg'], acc, f)},bg={t['bg']}]{ch}" for ch, f in (("░", .35), ("▒", .6), ("▓", .85)))
-    eq = ((fairy_lights if t["name"] == "xmas" else equalizer)(t, now) + " ") if pr["mode"] == "on" else ""
+    eq = ({"xmas": fairy_lights, "space": orbit_bar}.get(t["name"], equalizer)(t, now) + " ") if pr["mode"] == "on" else ""
     return f"{eq}{dither}#[fg={t['bg']},bg={acc},bold] {clock} #[default]"
 
 
@@ -481,9 +499,11 @@ class Canvas:
                     want, ch = (tx[1], top), tx[0]
                 else:
                     want, ch = (top, bot), "▀"
-                if sgr != want:
-                    buf.append(fgc(want[0]) + bgc(want[1]))
-                    sgr = want
+                if sgr is None or sgr[0] != want[0]:
+                    buf.append(fgc(want[0]))
+                if sgr is None or sgr[1] != want[1]:
+                    buf.append(bgc(want[1]))
+                sgr = want
                 buf.append(ch)
                 cur = (x + 1, yc)
         out.write("".join(buf))
@@ -904,6 +924,14 @@ class Scene:
                 d[0], d[1] = random.randrange(self.w), -random.randrange(6)
 
 
+def make_scene(w, h, t, rain=True):
+    """The theme's scene; rain=False is the short version behind the intro's logo."""
+    if t["name"] == "space":
+        import space
+        return space.SpaceScene(w, h, t, rain)
+    return Scene(w, h, t, rain)
+
+
 def run_scene(theme_name, seconds=None):
     """Full-screen lofi scene until a key is pressed (lock-command after idle, or the menu preview)."""
     t = theme(theme_name)
@@ -915,12 +943,13 @@ def run_scene(theme_name, seconds=None):
             if cur != size:
                 size = cur
                 w, h = size
-                cv, sc = Canvas(w, h), Scene(w, h, t)
+                cv, sc = Canvas(w, h), make_scene(w, h, t)
                 tm.out.write("\033[2J")
             now = time.time() - t0
             sc.draw(cv, now)
             cv.text(2, 0, time.strftime("%H:%M"), t["dim"])
-            msg = "❅ merry christmas · any key to wake ❅" if t["name"] == "xmas" else "♪ lofi · any key to wake"
+            msg = {"xmas": "❅ merry christmas · any key to wake ❅", "space": "✦ one hour here is seven years on earth · any key to wake ✦"
+                   }.get(t["name"], "♪ lofi · any key to wake")
             cv.text((w - len(msg)) // 2, h - 1, msg, t["dim"])
             t1 = time.time()
             cv.flush(tm.out)
@@ -972,15 +1001,15 @@ def run_splash(theme_name):
     w, h = min(W - 2, 64), 14
     ox, oy = (W - w) // 2, max(0, (Hc - h) // 2 - 1)
     with tm:
-        cv, sc = Canvas(w, h, ox, oy), Scene(w, h, t, rain=False)
+        cv, sc = Canvas(w, h, ox, oy), make_scene(w, h, t, rain=False)
         t0, lw = time.time(), LOGO_W
-        lx, ly = (w - lw) // 2 - 2, 3
+        lx, ly = 5 if t["name"] == "space" else (w - lw) // 2 - 2, 3  # the cat and the hole need the right half
         while True:
             now = time.time() - t0
             sc.draw(cv, now * 1.5)
             draw_logo(cv, t, lx, ly, min(1.0, max(0.0, (now - .15) / .55)) * (lw + 4))
             if now > .8:
-                cv.text((w - 15) // 2, h - 3, "merry christmas" if t["name"] == "xmas" else "claude sessions", t["fg"])
+                cv.text(8 if t["name"] == "space" else (w - 15) // 2, h - 2 if t["name"] == "space" else h - 3, "merry christmas" if t["name"] == "xmas" else "claude sessions", t["fg"])
             cv.flush(tm.out)
             if tm.key(.05) or now > 1.35:
                 return
@@ -1063,7 +1092,7 @@ def run_menu(session, first=False):
             o.append(f"\033[{y + 2};{x0}H{lab(2, 'Idle scene ')}  {choices(IDLE_CHOICES, pr['idle'], lambda v: 'off' if not v else f'{v} min')}")
             o.append(f"\033[{y + 3};{x0}H{lab(3, 'Mode       ')}  {choices(LEVELS, pr['level'], lambda v: v)}"
                      f"   {fgc(t['dim'])}noob = + claude / ✕ claude buttons · pro = keys only\033[0m")
-            hint = "←/→ change · ↑/↓ row · 1 2 3 theme · s splash · i scene · Enter keep · Esc undo"
+            hint = "←/→ change · ↑/↓ row · 1-4 theme · s splash · i scene · Enter keep · Esc undo"
             o.append(f"\033[{y + 5};{x0}H{fgc(t['dim'])}{hint[:W - x0 - 1]}\033[0m")
             if first:
                 o.append(f"\033[{y + 6};{x0}H{fgc(t['dim'])}change it any time: Alt+T in tmux, or  cs vibe\033[0m")
@@ -1090,7 +1119,7 @@ def run_menu(session, first=False):
                     sel = (sel - 1) % len(rows)
                 elif k in (b"\x1b[B", b"j", b"\t"):
                     sel = (sel + 1) % len(rows)
-                elif k in (b"1", b"2", b"3"):
+                elif k in (b"1", b"2", b"3", b"4"):
                     pr["theme"], sel = list(THEMES)[int(k) - 1], 0
                     live()
                 elif step:
@@ -1100,7 +1129,7 @@ def run_menu(session, first=False):
                     live()
                 elif k in (b"s", b"i"):
                     tm.out.write("\033[?1049l"); tm.out.flush()
-                    run_splash(pr["theme"]) if k == b"s" else run_scene(pr["theme"], seconds=8)
+                    run_splash(pr["theme"]) if k == b"s" else run_scene(pr["theme"], seconds=12 if pr["theme"] == "space" else 8)
                     tm.out.write("\033[?1049h\033[?25l\033[?7l\033[2J")
 
 
