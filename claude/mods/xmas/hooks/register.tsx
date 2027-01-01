@@ -8,7 +8,15 @@ const ledge = atom({ plugin: 'xmas', key: 'ledge' } as const, 0 as Ledge)
 const isOn = atom({ plugin: 'xmas', key: 'isOn' } as const, false)
 
 // Inside a cs tmux session the look follows that person's cs theme; anywhere else it is simply on.
-const THEME = 'if [ -n "$TMUX_PANE" ]; then tmux display-message -p -t "$TMUX_PANE" "#{@t_name}"; fi'
+// A background session has no TMUX_PANE of its own, so look for it in the processes that started it (Linux only).
+const THEME = [
+  'pane=$TMUX_PANE; p=$$',
+  'while [ -z "$pane" ] && [ "${p:-0}" -gt 1 ] && [ -r "/proc/$p/status" ]; do',
+  '  pane=$(tr "\\0" "\\n" < "/proc/$p/environ" 2>/dev/null | sed -n "s/^TMUX_PANE=//p")',
+  '  p=$(sed -n "s/^PPid:[^0-9]*//p" "/proc/$p/status")',
+  'done',
+  'if [ -n "$pane" ]; then tmux display-message -p -t "$pane" "#{@t_name}"; fi',
+].join('\n')
 
 const WORDS = [
   'Decking the halls', 'Wrapping presents', 'Checking the list twice', 'Baking gingerbread', 'Trimming the tree',
